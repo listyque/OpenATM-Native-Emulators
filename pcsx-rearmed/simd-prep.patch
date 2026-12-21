@@ -1,0 +1,222 @@
+--- a/plugins/gpu-gles/gpuDraw.c
++++ b/plugins/gpu-gles/gpuDraw.c
+@@ -828,2 +828,27 @@
++#ifdef PCSX_LEGACY_GLES
++#include <arm_neon.h>
++static inline BOOL offset_neon(unsigned corners)
++{
++ // Decode signed 11-bit GP0 coordinates before applying the display offset.
++ int16x8_t xy = {lx0, lx1, lx2, corners == 4 ? lx3 : 0,
++                 ly0, ly1, ly2, corners == 4 ? ly3 : 0};
++ if (!(dwActFixes & 16)) {
++  xy = vshrq_n_s16(vshlq_n_s16(xy, SIGNSHIFT - 16), SIGNSHIFT - 16);
++  lx0 = xy[0]; lx1 = xy[1]; lx2 = xy[2];
++  ly0 = xy[4]; ly1 = xy[5]; ly2 = xy[6];
++  if (corners == 4) { lx3 = xy[3]; ly3 = xy[7]; }
++  if (corners == 4 ? CheckCoord4() : CheckCoord3()) return TRUE;
++ }
++ int32x4_t x = vaddq_s32(vmovl_s16(vget_low_s16(xy)), vdupq_n_s32(PSXDisplay.CumulOffset.x));
++ int32x4_t y = vaddq_s32(vmovl_s16(vget_high_s16(xy)), vdupq_n_s32(PSXDisplay.CumulOffset.y));
++ float32x4_t fx = vcvtq_f32_s32(x), fy = vcvtq_f32_s32(y);
++ for (unsigned i = 0; i < corners; ++i) {
++  vertex[i].x = fx[i];
++  vertex[i].y = fy[i];
++ }
++ return FALSE;
++}
++#endif
++
+ BOOL offset3(void)
+ {
+@@ -831,4 +856,7 @@
+   SetOGLDisplaySettings(1);
+
++#ifdef PCSX_LEGACY_GLES
++ if (pcsx_fast_gp0) return offset_neon(3);
++#endif
+  if(!(dwActFixes&16))
+   {
+@@ -860,4 +888,7 @@
+   SetOGLDisplaySettings(1);
+
++#ifdef PCSX_LEGACY_GLES
++ if (pcsx_fast_gp0) return offset_neon(4);
++#endif
+  if(!(dwActFixes&16))
+   {
+@@ -1112,6 +1143,22 @@
+ 
+ ///////////////////////////////////////////////////////// 
+ 
++#if defined(PCSX_LEGACY_GLES) && defined(OWNSCALE)
++static void cached_atlas_uv(unsigned vertices)
++{
++ static float uv[256];
++ if (!uv[1])
++  for (unsigned i = 1; i < 256; ++i)
++   uv[i] = (float)i / ST_FAC;
++ for (unsigned i = 0; i < vertices; ++i)
++  {
++   vertex[i].sow = uv[gl_ux[i]];
++   vertex[i].tow = uv[gl_vy[i]];
++  }
++ if (pcsx_prep_profile) pcsx_prep_uv_vertices += vertices;
++}
++#endif
++
+ void assignTexture3(void)
+ {
+  if(bUsingTWin)
+@@ -1127,6 +1174,11 @@
+  else
+   {
+ #ifdef OWNSCALE
++#ifdef PCSX_LEGACY_GLES
++   if (pcsx_simd_prep) cached_atlas_uv(3);
++   else
++#endif
++    {
+    vertex[0].sow=(float)gl_ux[0] / ST_FACTRI;
+    vertex[0].tow=(float)gl_vy[0] / ST_FACTRI;
+    vertex[1].sow=(float)gl_ux[1] / ST_FACTRI;
+@@ -1134,6 +1186,7 @@
+    vertex[1].tow=(float)gl_vy[1] / ST_FACTRI;
+    vertex[2].sow=(float)gl_ux[2] / ST_FACTRI;
+    vertex[2].tow=(float)gl_vy[2] / ST_FACTRI;
++    }
+ #else
+    vertex[0].sow=gl_ux[0];
+    vertex[0].tow=gl_vy[0];
+@@ -1194,6 +1247,11 @@
+  else
+   {
+ #ifdef OWNSCALE
++#ifdef PCSX_LEGACY_GLES
++   if (pcsx_simd_prep) cached_atlas_uv(4);
++   else
++#endif
++    {
+    vertex[0].sow=(float)gl_ux[0] / ST_FAC;
+    vertex[0].tow=(float)gl_vy[0] / ST_FAC;
+    vertex[1].sow=(float)gl_ux[1] / ST_FAC;
+@@ -1202,6 +1260,7 @@
+    vertex[2].tow=(float)gl_vy[2] / ST_FAC;
+    vertex[3].sow=(float)gl_ux[3] / ST_FAC;
+    vertex[3].tow=(float)gl_vy[3] / ST_FAC;
++    }
+ #else
+    vertex[0].sow=gl_ux[0];
+    vertex[0].tow=gl_vy[0];
+--- a/plugins/gpu-gles/gpuPrim.c
++++ b/plugins/gpu-gles/gpuPrim.c
+@@ -151,14 +151,20 @@ unsigned int DoubleBGR2RGB (unsigned int BGR)
+ {
++#if defined(PCSX_LEGACY_GLES) && defined(__ARM_FEATURE_SIMD32)
++ unsigned int res;
++ __asm__("uqadd8 %0, %1, %1" : "=r"(res) : "r"(BGR));
++ return res & 0x00ffffffu;
++#else
+  unsigned int ebx,eax,edx;
+ 
+  ebx=(BGR&0x000000ff)<<1;
+  if(ebx&0x00000100) ebx=0x000000ff;
+ 
+  eax=(BGR&0x0000ff00)<<1;
+  if(eax&0x00010000) eax=0x0000ff00;
+ 
+  edx=(BGR&0x00ff0000)<<1;
+  if(edx&0x01000000) edx=0x00ff0000;
+ 
+  return (ebx|eax|edx);
++#endif
+ }
+--- a/plugins/gpu-gles/gpuTexture.c
++++ b/plugins/gpu-gles/gpuTexture.c
+@@ -73,6 +73,10 @@
+ //#include "plugins.h"
+ #include "gpuExternals.h"
+ #include "gpuTexture.h"
++
++#ifdef PCSX_LEGACY_GLES
++#include "prep-neon.h"
++#endif
+ #include "gpuPlugin.h"
+ #include "gpuPrim.h"
+ 
+@@ -2484,6 +2488,10 @@
+  unsigned int a,r,g,b,cnt,h;
+  unsigned int scol[8];
+  
++#ifdef PCSX_LEGACY_GLES
++ const struct pcsx_prep_time unpack_start = pcsx_prep_texture_start();
++ unsigned neon_pixels = 0, neon_palette = 0;
++#endif
+  LTCOL=TCF[DrawSemiTrans];
+ 
+  pa=px=(unsigned int *)ubPaletteBuffer;
+@@ -2548,13 +2556,27 @@
+     x2a=x2?(x2-1):0;//if(x2) x2a=x2-1; else x2a=0;
+     sxm=x1&1;sxh=x1>>1;
+     j=sxm?(x1+1):x1;//if(sxm) j=x1+1; else j=x1;
++#ifdef PCSX_LEGACY_GLES
++    const bool neon = pcsx_simd_prep && x2 + 1 - j >= 16;
++    struct pcsx_clut4 table;
++    if (neon) table = pcsx_clut4_prepare(pa);
++#endif
+     for(column=y1;column<=y2;column++)
+      {
+       cSRCPtr = psxVub + start + (column<<11) + sxh;
+     
+       if(sxm) *ta++=*(pa+((*cSRCPtr++ >> 4) & 0xF));
+ 
+-      for(row=j;row<x2a;row+=2)
++      row=j;
++#ifdef PCSX_LEGACY_GLES
++      if (neon)
++       {
++        for (; row + 15 <= x2; row += 16, cSRCPtr += 8, ta += 16)
++         pcsx_clut4_expand16(ta, cSRCPtr, &table);
++        neon_pixels += row - j;
++       }
++#endif
++      for(;row<x2a;row+=2)
+        {
+         *ta    =*(pa+(*cSRCPtr & 0xF)); 
+         *(ta+1)=*(pa+((*cSRCPtr >> 4) & 0xF)); 
+@@ -2614,6 +2636,18 @@
+      {
+       wSRCPtr=psxVuw+palstart;
+ 
++#ifdef PCSX_LEGACY_GLES
++      if (pcsx_simd_prep && (LTCOL == P8RGBA || LTCOL == XP8RGBA_0 || LTCOL == CP8RGBA_0 || LTCOL == XP8RGBA_1))
++       {
++        enum pcsx_palette_mode palette_mode = LTCOL == P8RGBA ? PALETTE_SIMPLE :
++             LTCOL == CP8RGBA_0 ? PALETTE_COLOR_KEY :
++             LTCOL == XP8RGBA_1 ? PALETTE_SEMITRANS : PALETTE_OPAQUE;
++        if (pcsx_clut8_prepare(pa, wSRCPtr, palette_mode)) ubOpaqueDraw = 1;
++        neon_palette = 256;
++       }
++      else
++#endif
++       {
+       row=64;do
+        {
+         *px    =LTCOL(*wSRCPtr);
+@@ -2623,6 +2657,7 @@
+         row--;px+=4;wSRCPtr+=4;
+        }
+       while (row);
++       }
+ 
+       column=dy;do 
+        {
+@@ -2669,6 +2704,9 @@
+    //--------------------------------------------------//
+    // others are not possible !
+   }
++#ifdef PCSX_LEGACY_GLES
++ pcsx_prep_texture_finish(unpack_start, mode, dx * dy, neon_pixels, neon_palette);
++#endif
+ 
+  x2a=dx+xalign;
+ 

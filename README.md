@@ -17,6 +17,18 @@ A collection of emulator ports for OpenATM handhelds. The table tracks developme
 | **ATM PSP** | PlayStation Portable | Experimental ARMv7 execution and graphics |
 | **ATM GC** | GameCube | Experimental PowerPC translation |
 
+## Source code
+
+| Component | Source snapshot | Scope |
+| --- | --- | --- |
+| [N64 Native](n64-native/) | 547355c | MIPS interpreter, ARM JIT, static translator, audio and SGX renderer |
+| [ATM PSX](atm-psx/) | 9785218 | CPU, GTE, SPU, CD, renderer and LCD queue |
+| [OpenATM Retro](frontend/) | a8b53d11 | Shared frontend integration |
+| [PCSX-ReARMed](pcsx-rearmed/) · [Nintendo DS](nds/) | 781f0b37 · 00829f58 | Port patches |
+| [ParaLLEl N64](n64/) · [PPSSPP](psp/) | 7b340947 · 84fd67f | Port patches |
+
+See [Build notes](BUILD.md) for the ROM-free checks and ARM core targets. ATM PSP and ATM GC are still experimental. The PPSSPP patches are for a separate port.
+
 ## On the handheld · Nintendo 64
 
 Frames presented per second in short gameplay samples. Both consoles ran with audio, frame skipping off and motion interpolation off.

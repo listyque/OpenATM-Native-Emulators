@@ -1,0 +1,35 @@
+diff --git a/GPU/Common/TextureCacheCommon.cpp b/GPU/Common/TextureCacheCommon.cpp
+--- a/GPU/Common/TextureCacheCommon.cpp
++++ b/GPU/Common/TextureCacheCommon.cpp
+@@ -18,5 +18,6 @@
+ #include "ppsspp_config.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ 
+ #include "Common/Common.h"
+@@ -32,5 +33,6 @@
+ #include "Core/HDRemaster.h"
+ #include "Core/Config.h"
+ #include "Core/Debugger/MemBlockInfo.h"
++#include "Core/ELF/ParamSFO.h"
+ #include "Core/System.h"
+ #include "Core/HW/Display.h"
+@@ -2456,6 +2458,17 @@ void TextureCacheCommon::ApplyTextureFramebuffer(VirtualFramebuffer *framebuffer,
+ 	}
+ 
+ 	SamplerCacheKey samplerKey = GetFramebufferSamplingParams(framebuffer->bufferWidth, framebuffer->bufferHeight);
++#if defined(USING_GLES2)
++	static const bool stockBloom = std::getenv("OPENATM_PSP_TEST_STOCK_BLOOM") != nullptr;
++	// Ghost of Sparta packs the shrinking copies for its blur into this color atlas.
++	if (!stockBloom && !depth && !need_depalettize && framebuffer->fb_address == 0x04162000 &&
++		framebuffer->bufferWidth == 864 && framebuffer->bufferHeight == 272 && g_paramSFO.GetDiscID() == "UCES01473") {
++		samplerKey.minFilt = true;
++		samplerKey.magFilt = true;
++		static bool reported = false;
++		if (!reported) { INFO_LOG(Log::G3D, "OpenATM: linear Ghost of Sparta bloom atlas"); reported = true; }
++	}
++#endif
+ 	ApplySamplingParams(samplerKey);
+ 
+ 	// Since we've drawn using thin3d, might need these.

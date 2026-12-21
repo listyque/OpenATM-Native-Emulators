@@ -1,0 +1,321 @@
+--- a/plugins/gpu-gles/gpuTexture.c
++++ b/plugins/gpu-gles/gpuTexture.c
+@@ -3471,6 +3471,10 @@ void DefineSubTextureSort(void)
+  if(!gTexName)
+   {
+    glGenTextures(1, &gTexName); glError();
++#ifdef PCSX_LEGACY_GLES
++   if (iFilterType == 1 || (!iFilterType && iFilter == GL_LINEAR))
++    pcsx_register_atlas_page(gTexName);
++#endif
+    glBindTexture(GL_TEXTURE_2D, gTexName); glError();
+ 
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, iClampType); glError();
+--- a/plugins/gpu-gles/gpulib_if.c
++++ b/plugins/gpu-gles/gpulib_if.c
+@@ -314,8 +314,44 @@ ChangeDispOffsetsX();
+ if(bUp) updateDisplay();                              // yeah, real update (swap buffer)
+ }
+ 
++#ifdef PCSX_LEGACY_GLES
++static void pcsx_gp1_async(unsigned int gdata);
++static int pcsx_gp0_async_active(void);
++#endif
++
++void GPUwriteStatus_ext_async(unsigned int gdata);
++
+ #define GPUwriteStatus_ext GPUwriteStatus_ext // for gpulib to see this
+ void GPUwriteStatus_ext(unsigned int gdata)
++{
++ if (!is_opened)
++  return;
++#ifdef PCSX_LEGACY_GLES
++ unsigned int cmd = (gdata >> 24) & 0xff;
++ if (cmd == 5 && pcsx_async_gp1_enabled() && !PSXDisplay.Interlaced &&
++     pcsx_gp0_async_active()) {
++  pcsx_gp1_async(gdata);
++  return;
++ }
++ if (pcsx_relax_gp1) {
++  if (cmd == 3 && (int)(gdata & 1) == PSXDisplay.Disabled)
++   return;
++  if (cmd == 5 && !PSXDisplay.Interlaced && !(dwActFixes & 8) && !((gdata >> 10) & 0x200)) {
++   short sx = (short)(gdata & 0x3ff);
++   short sy = (short)((gdata >> 10) & 0x1ff);
++   if (sx > 1000) sx = 0;
++   if (PSXDisplay.DisplayPosition.x == sx && PSXDisplay.DisplayPosition.y == sy &&
++       PreviousPSXDisplay.DisplayModeNew.y == 0)
++    return;
++  }
++ }
++ if (!pcsx_relax_gp1 || pcsx_gp1_needs_sync(cmd))
++  pcsx_gp0_sync_reason(0);
++#endif
++ GPUwriteStatus_ext_async(gdata);
++}
++
++void GPUwriteStatus_ext_async(unsigned int gdata)
+ {
+  if (!is_opened)
+   return;
+@@ -482,6 +518,29 @@ switch((gdata>>24)&0xff)
+ #include <stdint.h>
+ 
+ #include "../gpulib/gpu.c"
++#ifdef PCSX_LEGACY_GLES
++#include "pcsx-stage-profile.h"
++void pcsx_gp0_sync_reason(unsigned reason)
++{
++ if (!gpu_async_enabled(&gpu))
++  return;
++ uint64_t start = pcsx_stage_time(CLOCK_MONOTONIC);
++ gpu_async_sync(&gpu);
++ pcsx_gp0_sync_record(reason, pcsx_stage_time(CLOCK_MONOTONIC) - start);
++}
++void pcsx_gp0_sync(void)
++{
++ pcsx_gp0_sync_reason(5);
++}
++static int pcsx_gp0_async_active(void)
++{
++ return gpu_async_enabled(&gpu) != 0;
++}
++static void pcsx_gp1_async(unsigned int gdata)
++{
++ gpu_async_gp1_ext(&gpu, gdata);
++}
++#endif
+ 
+ static void set_vram(void *vram)
+ {
+@@ -558,6 +617,9 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
+   for (; list < list_end; list += 1 + len)
+   {
+     cmd = *list >> 24;
++#ifdef PCSX_LEGACY_GLES
++    if (gpu_async_enabled(&gpu) && ((cmd >= 0x80 && cmd <= 0x9f) || (cmd >= 0xdb && cmd <= 0xdf))) break;
++#endif
+     len = cmd_lengths[cmd];
+     if (list + 1 + len > list_end) {
+       cmd = -1;
+@@ -684,6 +746,10 @@ int vout_finish(void)
+ 
+ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
+ {
++#ifdef PCSX_LEGACY_GLES
++ if (PSXDisplay.Interlaced || bRenderFrontBuffer)
++  pcsx_gp0_sync_reason(3);
++#endif
+  if(PSXDisplay.Interlaced)                            // interlaced mode?
+  {
+   if(PSXDisplay.DisplayMode.x>0 && PSXDisplay.DisplayMode.y>0)
+@@ -734,6 +800,9 @@ long GPUopen(unsigned long *disp, char *cap, char *cfg)
+  MakeDisplayLists();
+ 
+  is_opened = 1;
++#ifdef PCSX_LEGACY_GLES
++ if (!ret && pcsx_gp0_worker_requested()) gpu_async_enable(&gpu, 1);
++#endif
+  return ret;
+ }
+ 
+@@ -741,6 +810,9 @@ long GPUclose(void)
+ {
+  if (!is_opened)
+   return 0;
++#ifdef PCSX_LEGACY_GLES
++ gpu_async_stop(&gpu);
++#endif
+  is_opened = 0;
+ 
+  KillDisplayLists();
+--- a/plugins/gpulib/gpu.c
++++ b/plugins/gpulib/gpu.c
+@@ -527,15 +527,24 @@ static int do_vram_io(struct psx_gpu *gpu, uint32_t *data, int count, int is_rea
+   int l, async_queued = 0;
+ 
++#ifdef PCSX_LEGACY_GLES
++  if (gpu_async_enabled(gpu) && !is_read && o == 0 &&
++      count <= AGPU_DMA_MAX && (w * h == count * 2 || ((w * h & 1) && w * h + 1 == count * 2)))
++#else
+   if (gpu_async_enabled(gpu) && !is_read && o == 0 &&
+       count <= AGPU_DMA_MAX && w * h == count * 2)
++#endif
+     async_queued = gpu_async_try_dma(gpu, data, count);
+   if (async_queued) {
+     gpu->dma.h = 0;
+     finish_vram_transfer(gpu, 0, 1);
+     return count;
+   }
+   if (o == 0)
++#ifdef PCSX_LEGACY_GLES
++    pcsx_gp0_sync_reason(1);
++#else
+     sync_renderer(gpu);
++#endif
+ 
+   count *= 2; // operate in 16bpp pixels
+   if (gpu->dma.offset) {
+@@ -1168,9 +1172,13 @@ static void GPUupdateLace(void)
+   }
+ #endif
+ 
++#ifndef PCSX_LEGACY_GLES
+   if (gpu_async_enabled(&gpu))
+     delay_vout_update = gpu_async_sync_scanout(&gpu);
+   else
++#else
++  if (!gpu_async_enabled(&gpu))
++#endif
+     renderer_flush_queues();
+ 
+   if (!delay_vout_update)
+@@ -1273,7 +1281,11 @@ void GPUrearmedCallbacks(const struct rearmed_cbs *cbs)
+   renderer_set_config(cbs);
+   vout_set_config(cbs);
+ 
++#ifdef PCSX_LEGACY_GLES
++  gpu_async_enable(&gpu, pcsx_gp0_worker_requested());
++#else
+   gpu_async_enable(&gpu, cbs->thread_rendering);
++#endif
+ }
+ 
+ // for standalone plugins only
+--- a/plugins/gpulib/gpu_async.c
++++ b/plugins/gpulib/gpu_async.c
+@@ -22,7 +22,11 @@
+ #define agpu_log(...)
+ 
+ // these constants must be power of 2
++#ifdef GPULIB_PLUGIN
++#define AGPU_BUF_LEN    (1024*1024/4u)
++#else
+ #define AGPU_BUF_LEN    (128*1024/4u)
++#endif
+ #define AGPU_BUF_MASK   (AGPU_BUF_LEN - 1)
+ #define AGPU_AREAS_CNT  8u
+ #define AGPU_AREAS_MASK (AGPU_AREAS_CNT - 1)
+@@ -37,6 +41,9 @@
+ #define FAKECMD_SET_INTERLACE 0xdeu
+ #define FAKECMD_DMA_WRITE     0xddu
+ #define FAKECMD_BREAK         0xdcu
++#ifdef GPULIB_PLUGIN
++#define FAKECMD_GP1_EXT       0xdbu
++#endif
+ 
+ #if defined(__aarch64__) || defined(HAVE_ARMV7)
+ #define BARRIER() __asm__ __volatile__ ("dmb ishst" ::: "memory")
+@@ -117,6 +124,16 @@ struct cmd_break
+   uint32_t u32s[3];
+ };
+ 
++#ifdef GPULIB_PLUGIN
++union cmd_gp1_ext
++{
++  uint32_t u32s[3];
++  struct {
++    uint32_t cmd, gdata, pad;
++  };
++};
++#endif
++
+ static int noinline do_notify_screen_change(struct psx_gpu *gpu,
+     const union cmd_screen_change *cmd);
+ static int do_set_interlace(struct psx_gpu *gpu,
+@@ -443,11 +460,31 @@ int gpu_async_try_dma(struct psx_gpu *gpu, const uint32_t *data, int words)
+   // avoid double copying
+   used = agpu->pos_added - RDPOS(agpu->pos_used);
+   if (RDPOS(agpu->idle) && used == 0)
+     return 0;
++#ifdef GPULIB_PLUGIN
++  {
++    int need = (int)(sizeof(cmd) / 4) + ((w + 1) / 2) * (h + 1);
++    if (need >= AGPU_BUF_LEN)
++      return 0;
++    if (AGPU_BUF_LEN - used < need) {
++      slock_lock(agpu->lock);
++      run_thread_nolock(agpu);
++      while (need > (int)(AGPU_BUF_LEN - (agpu->pos_added - RDPOS(agpu->pos_used)))) {
++        assert(!agpu->idle);
++        assert(agpu->wait_mode == waitmode_none);
++        agpu->wait_mode = waitmode_progress;
++        scond_wait(agpu->cond_add, agpu->lock);
++      }
++      slock_unlock(agpu->lock);
++      pos_added = agpu->pos_added;
++    }
++  }
++#else
+   // only proceed if there is space to avoid messy sync
+   if (AGPU_BUF_LEN - used < sizeof(cmd) / 4 + ((w + 1) / 2) * (h + 1)) {
+     agpu_log(gpu, "agpu: dma: used %d\n", used);
+     return 0;
+   }
++#endif
+ 
+   cmd.cmd = HTOLE32(FAKECMD_DMA_WRITE << 24);
+@@ -540,6 +557,14 @@ static STRHEAD_RET_TYPE gpu_async_thread(void *unused)
+           renderer_flush_queues();
+           renderer_dirty = 0;
+           break;
++#ifdef GPULIB_PLUGIN
++        case FAKECMD_GP1_EXT: {
++          const union cmd_gp1_ext *c = list;
++          GPUwriteStatus_ext_async(c->gdata);
++          done += sizeof(*c) / 4;
++          break;
++        }
++#endif
+         default:
+           assert(0);
+           if (!done)
+@@ -816,6 +841,23 @@ void gpu_async_try_delayed_flip(struct psx_gpu *gpu, int force)
+   }
+ }
+ 
++#ifdef GPULIB_PLUGIN
++void gpu_async_gp1_ext(struct psx_gpu *gpu, uint32_t gdata)
++{
++  struct psx_gpu_async *agpu = gpu->async;
++  union cmd_gp1_ext cmd;
++  if (!agpu || (RDPOS(agpu->idle) && agpu->pos_added == RDPOS(agpu->pos_used))) {
++    GPUwriteStatus_ext_async(gdata);
++    return;
++  }
++  cmd.cmd = HTOLE32(FAKECMD_GP1_EXT << 24);
++  cmd.gdata = gdata;
++  cmd.pad = 0;
++  do_add_with_wait(agpu, cmd.u32s, sizeof(cmd) / 4);
++  run_thread(agpu);
++}
++#endif
++
+ void gpu_async_sync_ecmds(struct psx_gpu *gpu)
+ {
+   struct psx_gpu_async *agpu = gpu->async;
+--- a/plugins/gpulib/gpu_async.h
++++ b/plugins/gpulib/gpu_async.h
+@@ -6,7 +6,11 @@
+ struct psx_gpu;
+ struct psx_gpu_async;
+ 
++#ifdef GPULIB_PLUGIN
++#define AGPU_DMA_MAX 65536 // words
++#else
+ #define AGPU_DMA_MAX 4096 // words
++#endif
+ 
+ #ifdef USE_ASYNC_GPU
+ 
+@@ -23,6 +27,10 @@ void gpu_async_sync_ecmds(struct psx_gpu *gpu);
+ void gpu_async_try_delayed_flip(struct psx_gpu *gpu, int force);
+ void gpu_async_notify_screen_change(struct psx_gpu *gpu);
+ void gpu_async_set_interlace(struct psx_gpu *gpu, int enable, int is_odd);
++#ifdef GPULIB_PLUGIN
++void GPUwriteStatus_ext_async(unsigned int gdata);
++void gpu_async_gp1_ext(struct psx_gpu *gpu, uint32_t gdata);
++#endif
+ 
+ #else
+ 

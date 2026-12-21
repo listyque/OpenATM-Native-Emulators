@@ -1,0 +1,79 @@
+--- a/GLideN64/src/Graphics/ColorBufferReader.cpp
++++ b/GLideN64/src/Graphics/ColorBufferReader.cpp
+@@ -5,6 +5,11 @@
+ #include "Parameters.h"
+ #include <algorithm>
+ #include <cstring>
++#include <cstdlib>
++
++#ifdef OPENATM_N64_FRAME_TRACE
++extern "C" void n64_trace_read_copy(size_t bytes);
++#endif
+ 
+ namespace graphics {
+ 
+@@ -51,6 +56,12 @@
+ 		if (_height * widthBytes  > m_pixelData.size())
+ 			_height = static_cast<u32>(m_pixelData.size()) / widthBytes;
+ 
++#ifdef OPENATM_N64_FRAME_TRACE
++		static const bool skipInPlaceCopy = std::getenv("OPENATM_N64_READBACK_NO_COPY") != nullptr;
++		if (skipInPlaceCopy && _gpuData == pixelDataAlloc && _heightOffset == 0 && widthBytes == strideBytes)
++			return pixelDataAlloc;
++		n64_trace_read_copy(size_t(_height) * widthBytes);
++#endif
+ 		for (u32 index = 0; index < _height; ++index) {
+ 			memcpy(pixelDataAlloc + index * widthBytes, _gpuData + ((index + _heightOffset) * strideBytes), widthBytes);
+ 		}
+--- a/GLideN64/src/BufferCopy/ColorBufferToRDRAM.cpp
++++ b/GLideN64/src/BufferCopy/ColorBufferToRDRAM.cpp
+@@ -1,10 +1,10 @@
+ #include <assert.h>
+ #include <algorithm>
++#include <cstdlib>
+ 
+ #include "ColorBufferToRDRAM.h"
+ #include "WriteToRDRAM.h"
+ #if defined(OPENATM_N64_COPY_WORKERS)
+-#include <cstdlib>
+ #include <parallel-color-copy.h>
+ #endif
+ 
+@@ -81,6 +81,16 @@
+ 		readBuffer = m_pCurFrameBuffer->m_FBO;
+ 	}
+ 
++#if defined(HAVE_OPENGLES2) && defined(OPENATM_N64_FRAME_TRACE)
++	static const bool nativeReadback = std::getenv("OPENATM_N64_NATIVE_READBACK") != nullptr;
++	if (nativeReadback && m_pCurFrameBuffer->m_scale == 1.0f &&
++		!m_pCurFrameBuffer->isAuxiliary() && !Context::EglImage && !config.video.multisampling &&
++		m_pCurFrameBuffer->m_pTexture->width == colorBufferTexture->width &&
++		m_pCurFrameBuffer->m_pTexture->height == colorBufferTexture->height) {
++		gfxContext.bindFramebuffer(bufferTarget::READ_FRAMEBUFFER, readBuffer);
++		return true;
++	}
++#endif
+ 	if (!m_pCurFrameBuffer->isAuxiliary()) {
+ 		u32 x0 = 0;
+ 		u32 width;
+--- a/GLideN64/src/Graphics/OpenGLContext/opengl_GLInfo.cpp
++++ b/GLideN64/src/Graphics/OpenGLContext/opengl_GLInfo.cpp
+@@ -3,6 +3,7 @@
+ #include "opengl_Utils.h"
+ #include "opengl_GLInfo.h"
+ #include <regex>
++#include <cstdlib>
+ #include <Graphics/Parameters.h>
+ 
+ #ifdef EGL
+@@ -221,6 +222,10 @@
+ 	eglImage = eglImage &&
+ 	        ( (isGLES2 && GraphicBufferWrapper::isSupportAvailable()) || (isGLESX && GraphicBufferWrapper::isPublicSupportAvailable()) ) &&
+ 		    (renderer != Renderer::PowerVR) && (renderer != Renderer::Tegra) && (renderer != Renderer::Angle);
++#elif defined(OPENATM_N64_FRAME_TRACE)
++	// The EGLImage color buffer reader is only built for Android.
++	if (isGLES2 && std::getenv("OPENATM_N64_FIX_EGL_READER"))
++		eglImage = false;
+ #endif
+ 
+ 	if (renderer == Renderer::Intel) {

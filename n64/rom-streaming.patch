@@ -1,0 +1,377 @@
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 4a9f129..6356f4d 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -125,8 +125,6 @@ int d_cbutton;
+ int u_cbutton;
+ bool alternate_mapping;
+ 
+-static uint8_t* game_data = NULL;
+-static uint32_t game_size = 0;
+ 
+ static bool     emu_initialized     = false;
+ static unsigned audio_buffer_size   = 2048;
+@@ -402,37 +400,30 @@ static void n64StateCallback(void *Context, m64p_core_param param_type, int new_
+     }
+ }
+ 
+-static bool emu_step_load_data()
++static bool emu_step_load_data(const struct retro_game_info *game)
+ {
+     log_cb(RETRO_LOG_DEBUG, CORE_NAME ": [EmuThread] M64CMD_ROM_OPEN\n");
+ 
+-    if(CoreDoCommand(M64CMD_ROM_OPEN, game_size, (void*)game_data))
++    m64p_error result = game->path
++        ? CoreOpenRomFile(game->path)
++        : M64ERR_INPUT_INVALID;
++    if (result != M64ERR_SUCCESS)
+     {
+         if (log_cb)
+             log_cb(RETRO_LOG_ERROR, CORE_NAME ": failed to load ROM\n");
+-        goto load_fail;
++        return false;
+     }
+ 
+-    free(game_data);
+-    game_data = NULL;
+-
+     log_cb(RETRO_LOG_DEBUG, CORE_NAME ": [EmuThread] M64CMD_ROM_GET_HEADER\n");
+ 
+     if(CoreDoCommand(M64CMD_ROM_GET_HEADER, sizeof(ROM_HEADER), &ROM_HEADER))
+     {
+         if (log_cb)
+             log_cb(RETRO_LOG_ERROR, CORE_NAME ": failed to query ROM header information\n");
+-        goto load_fail;
++        return false;
+     }
+ 
+     return true;
+-
+-load_fail:
+-    free(game_data);
+-    game_data = NULL;
+-    //stop = 1;
+-
+-    return false;
+ }
+ 
+ static void emu_step_initialize(void)
+@@ -656,7 +647,7 @@ void retro_get_system_info(struct retro_system_info *info)
+     info->library_name = "Mupen64Plus-Next";
+     info->library_version = "3.0" FLAVOUR_VERSION GIT_VERSION;
+     info->valid_extensions = "n64|v64|z64|bin|u1";
+-    info->need_fullpath = false;
++    info->need_fullpath = true;
+     info->block_extract = false;
+ }
+ 
+@@ -1982,11 +1973,7 @@ bool retro_load_game(const struct retro_game_info *game)
+     }
+ #endif
+ 
+-    game_data = malloc(game->size);
+-    memcpy(game_data, game->data, game->size);
+-    game_size = game->size;
+-
+-    if (!emu_step_load_data())
++    if (!emu_step_load_data(game))
+         return false;
+ 
+     if(current_rdp_type == RDP_PLUGIN_GLIDEN64 || current_rdp_type == RDP_PLUGIN_PARALLEL)
+diff --git a/mupen64plus-core/src/api/frontend.c b/mupen64plus-core/src/api/frontend.c
+index d402dd2..f25aec0 100644
+--- a/mupen64plus-core/src/api/frontend.c
++++ b/mupen64plus-core/src/api/frontend.c
+@@ -126,6 +126,20 @@ EXPORT m64p_error CALL CoreDetachPlugin(m64p_plugin_type PluginType)
+     return M64ERR_SUCCESS;
+ }
+ 
++m64p_error CoreOpenRomFile(const char *path)
++{
++    if (!l_CoreInit)
++        return M64ERR_NOT_INIT;
++    if (g_EmulatorRunning || l_DiskOpen || l_ROMOpen)
++        return M64ERR_INVALID_STATE;
++    m64p_error result = open_rom_file(path);
++    if (result == M64ERR_SUCCESS) {
++        l_ROMOpen = 1;
++        cheat_init(&g_cheat_ctx);
++    }
++    return result;
++}
++
+ EXPORT m64p_error CALL CoreDoCommand(m64p_command Command, int ParamInt, void *ParamPtr)
+ {
+     m64p_error rval;
+diff --git a/mupen64plus-core/src/api/m64p_frontend.h b/mupen64plus-core/src/api/m64p_frontend.h
+index 0853eaa..f410574 100644
+--- a/mupen64plus-core/src/api/m64p_frontend.h
++++ b/mupen64plus-core/src/api/m64p_frontend.h
+@@ -88,6 +88,7 @@ EXPORT m64p_error CALL CoreDetachPlugin(m64p_plugin_type);
+ typedef m64p_error (*ptr_CoreDoCommand)(m64p_command, int, void *);
+ #if defined(M64P_CORE_PROTOTYPES)
+ EXPORT m64p_error CALL CoreDoCommand(m64p_command, int, void *);
++m64p_error CoreOpenRomFile(const char *path);
+ #endif
+ 
+ /* CoreOverrideVidExt()
+diff --git a/mupen64plus-core/src/device/memory/memory.c b/mupen64plus-core/src/device/memory/memory.c
+index 6625d19..7ba743f 100644
+--- a/mupen64plus-core/src/device/memory/memory.c
++++ b/mupen64plus-core/src/device/memory/memory.c
+@@ -41,6 +41,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <sys/mman.h>
+ 
+ #if defined(_WIN32) || defined(HAVE_LIBNX)
+ #include <malloc.h>
+@@ -239,6 +240,7 @@ enum {
+ 
+ static void*    mem_rom = NULL;
+ static uint32_t mem_rom_size = 0;
++static int      mem_rom_mapped = 0;
+ 
+ void* init_mem_base(void)
+ {
+@@ -287,6 +289,8 @@ void release_mem_base(void* mem_base)
+ 
+ void* init_mem_rom(uint32_t size)
+ {
++    if (mem_rom_mapped)
++        release_mem_rom();
+     if (size > mem_rom_size) {
+         mem_rom = realloc(mem_rom, size);
+         if (mem_rom == NULL)
+@@ -298,14 +302,28 @@ void* init_mem_rom(uint32_t size)
+     return mem_rom;
+ }
+ 
++int map_mem_rom(int fd, uint32_t size)
++{
++    /* A guest patch may modify a page without changing the backing ROM. */
++    void *mapping = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
++    if (mapping == MAP_FAILED)
++        return 0;
++    release_mem_rom();
++    mem_rom = mapping;
++    mem_rom_size = size;
++    mem_rom_mapped = 1;
++    return 1;
++}
++
+ void release_mem_rom(void)
+ {
+-    if (mem_rom != NULL) {
++    if (mem_rom_mapped)
++        munmap(mem_rom, mem_rom_size);
++    else
+         free(mem_rom);
+-        mem_rom = NULL;
+-    }
+-
++    mem_rom = NULL;
+     mem_rom_size = 0;
++    mem_rom_mapped = 0;
+ }
+ 
+ uint32_t* mem_base_u32(void* mem_base, uint32_t address)
+diff --git a/mupen64plus-core/src/device/memory/memory.h b/mupen64plus-core/src/device/memory/memory.h
+index 6115ed7..770482c 100644
+--- a/mupen64plus-core/src/device/memory/memory.h
++++ b/mupen64plus-core/src/device/memory/memory.h
+@@ -98,6 +98,7 @@ void apply_mem_mapping(struct memory* mem, const struct mem_mapping* mapping);
+ void* init_mem_base(void);
+ void release_mem_base(void* mem_base);
+ void* init_mem_rom(uint32_t size);
++int map_mem_rom(int fd, uint32_t size);
+ void release_mem_rom(void);
+ uint32_t* mem_base_u32(void* mem_base, uint32_t address);
+ 
+diff --git a/mupen64plus-core/src/main/rom.c b/mupen64plus-core/src/main/rom.c
+index 6a90cf0..bea2100 100644
+--- a/mupen64plus-core/src/main/rom.c
++++ b/mupen64plus-core/src/main/rom.c
+@@ -21,11 +21,17 @@
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ #include <ctype.h>
++#include <fcntl.h>
++#include <limits.h>
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
++#include <sys/vfs.h>
++#include <unistd.h>
++#include <linux/magic.h>
+ 
+ #define __STDC_FORMAT_MACROS
+ #include <inttypes.h>
+@@ -135,14 +141,13 @@ static void swap_copy_rom(void* dst, const void* src, size_t len, unsigned char*
+     }
+ }
+ 
++static m64p_error identify_rom(unsigned char imagetype, md5_byte_t digest[16]);
++
+ m64p_error open_rom(const unsigned char* romimage, unsigned int size)
+ {
+     md5_state_t state;
+     md5_byte_t digest[16];
+-    romdatabase_entry* entry;
+-    char buffer[256];
+     unsigned char imagetype;
+-    int i;
+ 
+     /* check input requirements */
+     if (romimage == NULL || !is_valid_rom(romimage, size))
+@@ -168,6 +173,126 @@ m64p_error open_rom(const unsigned char* romimage, unsigned int size)
+     md5_init(&state);
+     md5_append(&state, (const md5_byte_t*)((uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM)), g_rom_size);
+     md5_finish(&state, digest);
++    return identify_rom(imagetype, digest);
++}
++
++static int disk_backed(int fd)
++{
++    struct statfs fs;
++    return fstatfs(fd, &fs) == 0 &&
++           fs.f_type != TMPFS_MAGIC && fs.f_type != RAMFS_MAGIC;
++}
++
++static m64p_error stream_rom(FILE *input, unsigned int size, const char *path)
++{
++    uint32_t words[CHUNKSIZE / sizeof(uint32_t)];
++    uint8_t signature[4];
++    md5_state_t state;
++    md5_byte_t digest[16];
++    unsigned char imagetype;
++    FILE *converted = NULL;
++    m64p_error result = M64ERR_FILES;
++    const char *cache = getenv("OPENATM_N64_ROM_CACHE");
++
++    if (fread(signature, 1, sizeof(signature), input) != sizeof(signature) ||
++        !is_valid_rom(signature, size) || fseek(input, 0, SEEK_SET) != 0)
++        return M64ERR_INPUT_INVALID;
++
++    if (memcmp(signature, N64_SIGNATURE, sizeof(signature)) == 0)
++        imagetype = N64IMAGE;
++    else if (memcmp(signature, V64_SIGNATURE, sizeof(signature)) == 0)
++        imagetype = V64IMAGE;
++    else
++        imagetype = Z64IMAGE;
++
++    if (imagetype != N64IMAGE) {
++        char scratch[PATH_MAX];
++        int fd;
++        if (!cache || !*cache) {
++            DebugMessage(M64MSG_ERROR, "Set OPENATM_N64_ROM_CACHE to a writable disk directory for z64/v64.");
++            return M64ERR_FILES;
++        }
++        int length = snprintf(scratch, sizeof(scratch), "%s/.n64-rom-XXXXXX", cache);
++        if (length < 0 || (size_t)length >= sizeof(scratch))
++            return M64ERR_FILES;
++        fd = mkstemp(scratch);
++        if (fd < 0)
++            return M64ERR_FILES;
++        if (unlink(scratch) < 0 || !disk_backed(fd) || !(converted = fdopen(fd, "w+b"))) {
++            close(fd);
++            return M64ERR_FILES;
++        }
++    }
++
++    md5_init(&state);
++    for (unsigned int offset = 0; offset < size;) {
++        unsigned int count = size - offset;
++        if (count > sizeof(words))
++            count = sizeof(words);
++        if (fread(words, 1, count, input) != count)
++            goto done;
++        if (imagetype == V64IMAGE)
++            swap_buffer(words, 2, count / 2);
++        else if (imagetype == N64IMAGE)
++            swap_buffer(words, 4, count / 4);
++        if (offset == 0)
++            memcpy(&ROM_HEADER, words, sizeof(ROM_HEADER));
++        md5_append(&state, (const uint8_t *)words, count);
++        if (converted) {
++            swap_buffer(words, 4, count / 4);
++            if (fwrite(words, 1, count, converted) != count)
++                goto done;
++        }
++        offset += count;
++    }
++    md5_finish(&state, digest);
++
++    int fd = fileno(input);
++    if (converted) {
++        fd = fileno(converted);
++        if (fflush(converted) != 0 || fdatasync(fd) != 0)
++            goto done;
++    }
++    /* Reclaim the sequential scan before the game faults in its working set. */
++    posix_fadvise(fileno(input), 0, 0, POSIX_FADV_DONTNEED);
++    if (converted)
++        posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
++    if (!map_mem_rom(fd, size)) {
++        result = M64ERR_NO_MEMORY;
++        goto done;
++    }
++    g_rom_size = size;
++    g_RomWordsLittleEndian = 1;
++    DebugMessage(M64MSG_INFO, "Streaming ROM from disk: %s (%u bytes)", path, size);
++    result = identify_rom(imagetype, digest);
++done:
++    if (converted)
++        fclose(converted);
++    return result;
++}
++
++m64p_error open_rom_file(const char *path)
++{
++    struct stat st;
++    m64p_error result = M64ERR_FILES;
++    FILE *input = path ? fopen(path, "rb") : NULL;
++    if (!input)
++        return result;
++    if (fstat(fileno(input), &st) == 0 && S_ISREG(st.st_mode) &&
++        st.st_size >= 4096 && st.st_size <= 64 * 1024 * 1024 && st.st_size % 4 == 0 &&
++        disk_backed(fileno(input)))
++        result = stream_rom(input, (unsigned int)st.st_size, path);
++    else
++        DebugMessage(M64MSG_ERROR, "ROM must be a disk-backed file from 4 KiB to 64 MiB with word-aligned size.");
++    fclose(input);
++    return result;
++}
++
++static m64p_error identify_rom(unsigned char imagetype, md5_byte_t digest[16])
++{
++    romdatabase_entry* entry;
++    char buffer[256];
++    int i;
+     for ( i = 0; i < 16; ++i )
+         sprintf(buffer+i*2, "%02X", digest[i]);
+     buffer[32] = '\0';
+@@ -256,6 +381,7 @@ m64p_error close_rom(void)
+ {
+     /* Clear Byte-swapped flag, since ROM is now deleted. */
+     g_RomWordsLittleEndian = 0;
++    release_mem_rom();
+     DebugMessage(M64MSG_STATUS, "Rom closed.");
+ 
+     return M64ERR_SUCCESS;
+diff --git a/mupen64plus-core/src/main/rom.h b/mupen64plus-core/src/main/rom.h
+index 853fd3b..f678a05 100644
+--- a/mupen64plus-core/src/main/rom.h
++++ b/mupen64plus-core/src/main/rom.h
+@@ -39,6 +39,7 @@
+ /* ROM Loading and Saving functions */
+ 
+ m64p_error open_rom(const unsigned char* romimage, unsigned int size);
++m64p_error open_rom_file(const char *path);
+ m64p_error close_rom(void);
+ 
+ m64p_error open_disk(void);

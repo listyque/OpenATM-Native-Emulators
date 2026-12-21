@@ -1,0 +1,404 @@
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -1055,7 +1055,10 @@
+ 	ret = SPU_close();
+ 	if (ret < 0) { SysMessage(_("Error closing SPU plugin!")); }
+ 	// pcsx-rearmed: we handle gpu elsewhere
+-	//ret = GPU_close();
++#if defined(HAVE_LIBRETRO)
++	if (getenv("PCSX_GPU_PLUGIN") && GPU_close != NULL)
++		GPU_close();
++#endif
+ 	//if (ret < 0) { SysMessage(_("Error closing GPU plugin!")); return; }
+ }
+ 
+@@ -1077,6 +1080,15 @@
+ 
+ 	if (tmp != NULL) {
+ 		tmp++;
++#if defined(HAVE_LIBRETRO) && !defined(_WIN32) && !defined(NO_DYLIB)
++		const char *gpu_path = getenv("PCSX_GPU_PLUGIN");
++		if (gpu_path && *gpu_path && strcmp(tmp, "builtin_gpu") == 0) {
++			ret = dlopen(gpu_path, RTLD_NOW | RTLD_LOCAL);
++			if (!ret)
++				SysMessage("SGX GPU plugin %s: %s", gpu_path, dlerror());
++			return ret;
++		}
++#endif
+ 		for (i = 0; i < ARRAY_SIZE(builtin_plugins); i++)
+ 			if (strcmp(tmp, builtin_plugins[i]) == 0)
+ 				return (void *)(uintptr_t)(PLUGIN_DL_BASE + builtin_plugin_ids[i]);
+--- a/plugins/gpu-gles/gpuDraw.c
++++ b/plugins/gpu-gles/gpuDraw.c
+@@ -300,6 +300,9 @@
+ 
+ static int initEGL(void)
+ {
++#ifdef PCSX_LEGACY_GLES
++	return pcsx_gles2_open(&display, &surface);
++#else
+ 	NativeWindowType window = 0;
+ 
+ 	printf ("GL init\n");
+@@ -433,6 +436,7 @@
+ 
+ 	printf("GLES init ok\n");
+ 	return 0;
++#endif
+ }
+ 
+ static int created_gles_context;
+@@ -542,6 +546,9 @@
+  CleanupTextureStore();                                // bye textures
+ 
+  if(created_gles_context) {
++#ifdef PCSX_LEGACY_GLES
++  pcsx_gles2_close();
++#else
+   eglMakeCurrent( display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT );
+   eglDestroySurface( display, surface );
+   eglDestroyContext( display, context );
+@@ -551,6 +558,7 @@
+ 		if (x11Window) XDestroyWindow(x11Display, x11Window);
+ 		if (x11Colormap) XFreeColormap( x11Display, x11Colormap );
+ 		if (x11Display) XCloseDisplay(x11Display);
++#endif
+ #endif
+   created_gles_context=0;
+  }
+--- a/plugins/gpu-gles/gpulib_if.c
++++ b/plugins/gpu-gles/gpulib_if.c
+@@ -718,8 +718,12 @@
+   fprintf(stderr, "double GPUopen\n");
+   return -1;
+  }
++#ifdef PCSX_LEGACY_GLES
++ pcsx_render_size(&iResX, &iResY);
++#else
+  iResX = cbs->screen_w;
+  iResY = cbs->screen_h;
++#endif
+  rRatioRect.left   = rRatioRect.top=0;
+  rRatioRect.right  = iResX;
+  rRatioRect.bottom = iResY;
+@@ -731,11 +735,24 @@
+  InitializeTextureStore();                             // init texture mem
+ 
+  ret = GLinitialize(cbs->gles_display, cbs->gles_surface);
++ if (ret != 0)
++  return ret;
+  MakeDisplayLists();
+ 
+  is_opened = 1;
+  return ret;
+ }
++
++#ifdef PCSX_LEGACY_GLES
++void PCSXRenderEndFrame(void)
++{
++ if (pcsx_async_endframe_enabled() && !PSXDisplay.Interlaced && !bRenderFrontBuffer)
++  return;
++ pcsx_gp0_sync_reason(2);
++ if (is_opened)
++  pcsx_gles2_end_frame(!PSXDisplay.Disabled);
++}
++#endif
+ 
+ long GPUclose(void)
+ {
+@@ -764,7 +772,11 @@
+  iFilterType = cbs->gpu_peopsgl.iFilterType;
+  iFrameTexType = cbs->gpu_peopsgl.iFrameTexType;
+  iUseMask = cbs->gpu_peopsgl.iUseMask;
++#ifdef PCSX_LEGACY_GLES
++ bOpaquePass = 1;
++#else
+  bOpaquePass = cbs->gpu_peopsgl.bOpaquePass;
++#endif
+  bAdvancedBlend = cbs->gpu_peopsgl.bAdvancedBlend;
+  bUseFastMdec = cbs->gpu_peopsgl.bUseFastMdec;
+  iTexGarbageCollection = cbs->gpu_peopsgl.iTexGarbageCollection;
+--- a/frontend/libretro.c
++++ b/frontend/libretro.c
+@@ -99,6 +99,7 @@
+ static bool reset_pending = false;
+ 
+ static retro_video_refresh_t video_cb;
++static void (*openatm_present)(void);
+ static retro_input_poll_t input_poll_cb;
+ static retro_input_state_t input_state_cb;
+ static retro_environment_t environ_cb;
+@@ -2200,6 +2201,17 @@
+ 
+    load_memcards();
+    plugin_call_rearmed_cbs();
++   openatm_present = NULL;
++   if (getenv("PCSX_GPU_PLUGIN") && GPU_open != NULL) {
++      extern void *hGPUDriver;
++      unsigned long display = 0;
++      openatm_present = SysLoadSym(hGPUDriver, "PCSXRenderEndFrame");
++      if (!openatm_present || GPU_open(&display, "PCSX", NULL) != 0) {
++         openatm_present = NULL;
++         LogErr("failed to open SGX GPU plugin\n");
++         return false;
++      }
++   }
+    SysReset();
+ 
+    if (is_exe)
+@@ -3593,6 +3605,8 @@
+       pl_rearmed_cbs.fskip_dirty = 0;
+    }
+ 
++   if (openatm_present)
++      openatm_present();
+    video_cb((vout_fb_dirty || !vout_can_dupe) ? vout_buf_ptr : NULL,
+        vout_width, vout_height, vout_pitch_b);
+    vout_fb_dirty = 0;
+--- a/plugins/gpu-gles/gpuTexture.c
++++ b/plugins/gpu-gles/gpuTexture.c
+@@ -85,6 +85,11 @@
+ 
+ GLubyte       ubPaletteBuffer[256][4];
+ GLuint        gTexMovieName=0;
++#ifdef PCSX_LEGACY_GLES
++/* Keep pending movie draws from serializing the next texture upload. */
++static GLuint movie_textures[4];
++static unsigned next_movie;
++#endif
+ GLuint        gTexBlurName=0;
+ GLuint        gTexFrameName=0;
+ int           iTexGarbageCollection=1;
+@@ -593,8 +598,14 @@
+   }
+  iMaxTexWnds=0;                                        // no more tex wnds
+  //----------------------------------------------------//
++#ifdef PCSX_LEGACY_GLES
++ glDeleteTextures(4, movie_textures);
++ memset(movie_textures, 0, sizeof(movie_textures));
++ next_movie = 0;
++#else
+  if(gTexMovieName!=0)                                  // some movie tex?
+   glDeleteTextures(1, &gTexMovieName);                 // -> delete it
++#endif
+   glError();
+  gTexMovieName=0;                                      // no more movie tex
+  //----------------------------------------------------//
+@@ -971,7 +982,7 @@
+         if(ldy) 
+          {ldy--;
+           for(TXU=g_x1;TXU<=g_x2;TXU++)
+-           *ta++=*(ta-(g_x2-g_x1));
++           { *ta = *(ta - (g_x2-g_x1)); ++ta; }
+          }
+        }
+ 
+@@ -1048,7 +1059,7 @@
+         if(ldy) 
+          {ldy--;
+           for(TXU=g_x1;TXU<=g_x2;TXU++)
+-           *ta++=*(ta-(g_x2-g_x1));
++           { *ta = *(ta - (g_x2-g_x1)); ++ta; }
+          }
+ 
+        }
+@@ -1173,7 +1184,7 @@
+         if(ldy) 
+          {ldy--;
+           for(TXU=g_x1;TXU<=g_x2;TXU++)
+-           *ta++=*(ta-(g_x2-g_x1));
++           { *ta = *(ta - (g_x2-g_x1)); ++ta; }
+          }
+        }
+ 
+@@ -1257,7 +1268,7 @@
+         if(ldy) 
+          {ldy--;
+           for(TXU=g_x1;TXU<=g_x2;TXU++)
+-           *ta++=*(ta-(g_x2-g_x1));
++           { *ta = *(ta - (g_x2-g_x1)); ++ta; }
+          }
+ 
+        }
+@@ -1959,9 +1970,16 @@
+ 
+ void DefineTextureMovie(void)
+ {
++#ifdef PCSX_LEGACY_GLES
++ unsigned slot = next_movie++ & 3;
++ gTexMovieName = movie_textures[slot];
++#endif
+  if(gTexMovieName==0)
+   {
+    glGenTextures(1, &gTexMovieName); glError();
++#ifdef PCSX_LEGACY_GLES
++   movie_textures[slot] = gTexMovieName;
++#endif
+    gTexName=gTexMovieName;
+    glBindTexture(GL_TEXTURE_2D, gTexName); glError();
+ 
+@@ -1979,9 +1997,9 @@
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, iFilter); glError();
+     }
+ 
+-   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, texturepart); glError();
+-  }
+- else 
++   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL); glError();
++  }
++ else
+   {
+    gTexName=gTexMovieName;glBindTexture(GL_TEXTURE_2D, gTexName); glError();
+   }
+@@ -2131,14 +2149,14 @@
+            *ta++=*((unsigned int *)pD)|0xff000000;
+            pD+=3;
+           }
+-         *ta++=*(ta-1);
++         { *ta = *(ta - 1); ++ta; }
+         }
+        if(b_Y)
+         {
+          dx=xrMovieArea.x1-xrMovieArea.x0+1;
+          for(row=xrMovieArea.x0;row<xrMovieArea.x1;row++)
+-          *ta++=*(ta-dx);
+-         *ta++=*(ta-1);
++          { *ta = *(ta - dx); ++ta; }
++         { *ta = *(ta - 1); ++ta; }
+         }
+       }
+      else
+@@ -2157,7 +2175,7 @@
+         {
+          dx=xrMovieArea.x1-xrMovieArea.x0;
+          for(row=xrMovieArea.x0;row<xrMovieArea.x1;row++)
+-          *ta++=*(ta-dx);
++          { *ta = *(ta - dx); ++ta; }
+         }
+       }
+     }
+@@ -2178,15 +2196,15 @@
+          startxy=((1024)*column)+xrMovieArea.x0;
+          for(row=xrMovieArea.x0;row<xrMovieArea.x1;row++)
+           *ta++=LTCOL(psxVuw[startxy++]|0x8000);
+-         *ta++=*(ta-1);
++         { *ta = *(ta - 1); ++ta; }
+         }
+ 
+        if(b_Y)
+         {
+          dx=xrMovieArea.x1-xrMovieArea.x0+1;
+          for(row=xrMovieArea.x0;row<xrMovieArea.x1;row++)
+-          *ta++=*(ta-dx);
+-         *ta++=*(ta-1);
++          { *ta = *(ta - dx); ++ta; }
++         { *ta = *(ta - 1); ++ta; }
+         }
+       }
+      else
+@@ -2202,7 +2220,7 @@
+         {
+          dx=xrMovieArea.x1-xrMovieArea.x0;
+          for(row=xrMovieArea.x0;row<xrMovieArea.x1;row++)
+-          *ta++=*(ta-dx);
++          { *ta = *(ta - dx); ++ta; }
+         }
+       }
+     }
+@@ -3468,6 +3480,27 @@
+ void DefineSubTextureSort(void)
+ {
+ 
++#ifdef PCSX_LEGACY_GLES
++ if (bOpaquePass && DrawSemiTrans && ubOpaqueDraw == 1) {
++  unsigned char has_a0 = 0, has_aff = 0;
++  unsigned char *p = (unsigned char *)texturepart;
++  size_t cnt = (size_t)DXTexS * (size_t)DYTexS;
++  for (size_t k = 0; k < cnt; ++k, p += 4) {
++   unsigned char a = p[3];
++   if (a == 0) has_a0 = 1;
++   else if (a == 0xff) has_aff = 1;
++   if (has_a0 && has_aff) break;
++  }
++  if (!has_a0) {
++   ubOpaqueDraw = 0;
++  } else if (!has_aff) {
++   p = (unsigned char *)texturepart;
++   for (size_t k = 0; k < cnt; ++k, p += 4)
++    if (p[3] == 0) p[3] = 0xff;
++   ubOpaqueDraw = 2;
++  }
++ }
++#endif
+  if(!gTexName)
+   {
+    glGenTextures(1, &gTexName); glError();
+@@ -3487,5 +3508,5 @@
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, iFilter); glError();
+     }
+-   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 256, 0,GL_RGBA, GL_UNSIGNED_BYTE, texturepart); glError();
++   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 256, 0,GL_RGBA, GL_UNSIGNED_BYTE, NULL); glError();
+   }
+  else glBindTexture(GL_TEXTURE_2D, gTexName); glError();
+--- a/libpcsxcore/psxbios.c
++++ b/libpcsxcore/psxbios.c
+@@ -3808,5 +3808,10 @@
+ 	spu_clear_mem(spu_config[0x22/2] << 3, 0x80000 - (spu_config[0x22/2] << 3));
+ 	// spu regs
+-	for (i = 0x1f801d80; i < sizeof(spu_config) / sizeof(spu_config[0]); i++)
+-		SPU_writeRegister(0x1f801d80 + i*2, spu_config[i], psxRegs.cycle);
++	for (i = 0; i < sizeof(spu_config) / sizeof(spu_config[0]); i++) {
++		u32 addr = 0x1f801d80 + i*2;
++		if (addr == 0x1f801db8 || addr == 0x1f801dba) continue;
++		SPU_writeRegister(addr, spu_config[i], psxRegs.cycle);
++	}
++	SPU_writeRegister(0x1f801db0, 0x7fff, psxRegs.cycle);
++	SPU_writeRegister(0x1f801db2, 0x7fff, psxRegs.cycle);
+ 	for (i = 0; i < 24; i++) {
+--- a/plugins/gpu-gles/gpuPrim.c
++++ b/plugins/gpu-gles/gpuPrim.c
+@@ -677,5 +677,9 @@
+ SemiTransParams TransSets[4]=
+ {
++#ifdef PCSX_LEGACY_GLES
++ {GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,127},
++#else
+  {GL_SRC_ALPHA,GL_SRC_ALPHA,          127},
++#endif
+  {GL_ONE,      GL_ONE,                255},
+  {GL_ZERO,     GL_ONE_MINUS_SRC_COLOR,255},
+@@ -987,8 +991,25 @@
+    if(!bTexEnabled)                                    // -> turn texturing on
+     {bTexEnabled=TRUE;glEnable(GL_TEXTURE_2D); glError();}
++#ifdef PCSX_LEGACY_GLES
++   if (DrawSemiTrans && ubOpaqueDraw == 2) {
++    if (bBlendEnable) { glDisable(GL_BLEND); glError(); bBlendEnable = FALSE; }
++    ubGloAlpha = ubGloColAlpha = 255;
++    ubOpaqueDraw = 0;
++    pcsx_set_tri_blend(0);
++   } else {
++    _Bool tri = (DrawSemiTrans && ubOpaqueDraw == 1 && !bDrawMultiPass && !bUseMultiPass && GlobalTextABR == 0);
++    pcsx_set_tri_blend(tri);
++    if (tri) ubOpaqueDraw = 0;
++   }
++#endif
+   }
+  else                                                  // no texture ?
+- if(bTexEnabled) 
++  {
++#ifdef PCSX_LEGACY_GLES
++   pcsx_set_tri_blend(0);
++#endif
++   if(bTexEnabled) 
+   {bTexEnabled=FALSE;glDisable(GL_TEXTURE_2D); glError();} // -> turn texturing off
++  }
+ 
+  if(bSCol)                                             // also set color ?
+@@ -1717,4 +1738,7 @@
+  STATUSREG&=~0x1800;                                   // clear the necessary bits
+  STATUSREG|=((gdata & 0x03) << 11);                    // set the current bits
+ 
++#ifdef PCSX_LEGACY_GLES
++ pcsx_set_mask_bit(gdata & 3);
++#endif
+  if(!iUseMask) return;

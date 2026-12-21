@@ -1,0 +1,99 @@
+--- a/userspace/xgbretro.c
++++ b/userspace/xgbretro.c
+@@ -29,4 +29,5 @@
+ #include "pcsx-sgx.h"
+ #include "pcsx-pcm-queue.h"
++#include "pcsx-stretch.h"
+ #include "pcsx-frame-clock.h"
+ #include "pcsx-stage-profile.h"
+@@ -262,4 +263,8 @@
+ 
+ /* Direct ALSA S32_LE stereo output (HDMI pcmC1D0p when HDMI active, else speaker/earphone pcmC0D0p) */
++static bool stretch_audio;
++static int16_t tick_pcm[2 * 3072];
++static unsigned tick_samples, stretched, source_samples, stretch_calls, delay_errors;
++
+ static void alsa_open(unsigned rate)
+ {
+@@ -272,6 +277,8 @@
+     if (pcm_fd < 0) return;
+ 
++    stretch_audio = hardware_gpu && getenv("PCSX_STRETCH");
+     struct snd_pcm_hw_params p;
+-    for (int attempt = 0; attempt < 2; attempt++) {
++    bool wide = stretch_audio;
++    for (;;) {
+         memset(&p, 0, sizeof(p));
+         for (int i = 0; i < SNDRV_PCM_HW_PARAM_LAST_INTERVAL - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL + 1; i++)
+@@ -287,8 +294,9 @@
+         p.intervals[SNDRV_PCM_HW_PARAM_PERIOD_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].min = 512;
+         p.intervals[SNDRV_PCM_HW_PARAM_PERIOD_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].max = 1024;
+-        p.intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].min = 4096;
++        p.intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].min = wide ? 8192 : 4096;
+         p.intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].max = 8192;
+         if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_HW_PARAMS, &p) == 0) break;
+-        if (attempt == 0 && req != 48000) { req = 48000; continue; }
++        if (req != 48000) { req = 48000; continue; }
++        if (wide) { wide = false; continue; }
+         close(pcm_fd); pcm_fd = -1; return;
+     }
+@@ -386,5 +394,5 @@
+ }
+ 
+-static void alsa_write_s16(const int16_t *data, size_t frames)
++static void alsa_output_s16(const int16_t *data, size_t frames)
+ {
+     if (paced_audio) {
+@@ -415,4 +423,38 @@
+         done += (x.result > 0) ? (size_t)x.result : chunk;
+     }
++}
++
++static void alsa_write_s16(const int16_t *data, size_t frames)
++{
++    if (!stretch_audio) { alsa_output_s16(data, frames); return; }
++    source_samples += frames;
++    if (tick_samples + frames > 2048) {
++        if (tick_samples) alsa_output_s16(tick_pcm, tick_samples);
++        tick_samples = 0;
++    }
++    if (frames > 2048) { alsa_output_s16(data, frames); return; }
++    memcpy(tick_pcm + 2 * tick_samples, data, frames * 2 * sizeof(*data));
++    tick_samples += frames;
++}
++
++static void finish_audio_tick(void)
++{
++    if (!tick_samples) return;
++    uint64_t start = timing_active ? pcsx_time_us() : 0;
++    snd_pcm_sframes_t delay = 0;
++    if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_DELAY, &delay) == 0 && delay >= 0) {
++        unsigned ready = delay + pcm_queue.pending + tick_samples;
++        unsigned target = hw_buf_frames >= 8192 ? hw_buf_frames * 3 / 4 : hw_buf_frames + hw_rate / 80;
++        if (ready < target && audio_submitted >= hw_buf_frames / 2) {
++            unsigned need = (target - ready) * 3 / 4;
++            unsigned extra = pcsx_stretch(tick_pcm, tick_samples, 3072, need);
++            tick_samples += extra;
++            stretched += extra;
++            stretch_calls += extra != 0;
++        }
++    } else ++delay_errors;
++    alsa_output_s16(tick_pcm, tick_samples);
++    tick_samples = 0;
++    if (start) timing_audio_us += pcsx_time_us() - start;
+ }
+ 
+@@ -1752,4 +1794,5 @@
+             timing.audio_in_core = timing_audio_us;
+         }
++        if (stretch_audio) finish_audio_tick();
+         ++ticks;
+         if (ticks == save_state_tick && !test_state_io(state_save, true)) {
+@@ -1820,4 +1863,7 @@
+                 ticks, (unsigned long long)core_us, video_frames, colored_frames, color_changes);
+     if (profile && paced_audio) {
++        if (stretch_audio)
++            fprintf(stderr, "PCSX_STRETCH source=%u extra=%u calls=%u delay_errors=%u core_rate=%u\n",
++                    source_samples, stretched, stretch_calls, delay_errors, core_rate);
+         fprintf(stderr, "PCSX_AUDIO pcm=%d rate=%u buffer_frames=%lu xruns=%u dropped=%llu eagain=%u pending=%zu "
+                         "submitted=%llu starts=%u stall_state=%d status_error=%d\n",

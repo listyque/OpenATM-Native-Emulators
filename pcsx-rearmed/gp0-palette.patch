@@ -1,0 +1,54 @@
+--- a/plugins/gpu-gles/gpuTexture.c
++++ b/plugins/gpu-gles/gpuTexture.c
+@@ -4177,8 +4177,21 @@
+      unsigned int l=0,row;
+ 
+-     unsigned int * lSRCPtr=(unsigned int *)(psxVuw+cx+(cy*1024));
+-     if(TextureMode==1) for(row=1;row<129;row++) l+=((*lSRCPtr++)-1)*row;
+-     else               for(row=1;row<9;row++)   l+=((*lSRCPtr++)-1)<<row;
+-     l=(l+HIWORD(l))&0x3fffL;
++     if (pcsx_gp0_sample) pcsx_gp0_section(GP0_CLUT);
++     static struct palette_tag { uint32_t epoch; unsigned key, sum; } tags[1024];
++     unsigned key = (cy * 1024u + cx) * 2u + TextureMode;
++     struct palette_tag *tag = &tags[(key * 2654435761u) >> 22];
++     uint32_t row_epoch = pcsx_clut_row_epoch[cy & 1023];
++     ++pcsx_clut_checks;
++     if (pcsx_clut_cache && tag->epoch == row_epoch && tag->key == key) {
++      ++pcsx_clut_hits;
++      l = tag->sum;
++     } else {
++      unsigned int * lSRCPtr=(unsigned int *)(psxVuw+cx+(cy*1024));
++      if(TextureMode==1) for(row=1;row<129;row++) l+=((*lSRCPtr++)-1)*row;
++      else               for(row=1;row<9;row++)   l+=((*lSRCPtr++)-1)<<row;
++      l=(l+HIWORD(l))&0x3fffL;
++      if (pcsx_clut_cache) *tag = (struct palette_tag){row_epoch, key, l};
++     }
++     if (pcsx_gp0_sample) pcsx_gp0_section(GP0_TEXTURE);
+      GivenClutId|=(l<<16);
+     }
+--- a/plugins/gpu-gles/gpuPrim.c
++++ b/plugins/gpu-gles/gpuPrim.c
+@@ -978,7 +978,9 @@
+   {
+    GLuint currTex;
++   if (pcsx_gp0_sample) pcsx_gp0_section(GP0_TEXTURE);
+    if(bUsingTWin)       currTex=LoadTextureWnd(GlobalTexturePage,GlobalTextTP, ulClutID);
+    else if(bUsingMovie) currTex=LoadTextureMovie();
+    else                 currTex=SelectSubTextureS(GlobalTextTP,ulClutID);
++   if (pcsx_gp0_sample) pcsx_gp0_section(GP0_REST);
+ 
+    if(gTexName!=currTex)
+--- a/plugins/gpu-gles/gpulib_if.c
++++ b/plugins/gpu-gles/gpulib_if.c
+@@ -486,4 +486,5 @@
+ static void set_vram(void *vram)
+ {
++ pcsx_clut_invalidate_rows(0, 1024);
+  psxVub=vram;
+  psxVuw=(unsigned short *)psxVub;
+@@ -657,4 +658,5 @@
+ void renderer_update_caches(int x, int y, int w, int h, int state_changed)
+ {
++ pcsx_clut_invalidate_rows(y, h);
+  VRAMWrite.x = x;
+  VRAMWrite.y = y;

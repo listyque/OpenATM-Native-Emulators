@@ -1,0 +1,253 @@
+--- a/GLideN64/src/DisplayWindow.h
++++ b/GLideN64/src/DisplayWindow.h
+@@ -13,6 +13,9 @@
+ 	void destroyGfxContext();
+ 	void reinitGfxContext();
+ 	void swapBuffers();
++#ifdef OPENATM_N64_FRAME_TRACE
++	void repeatBuffers();
++#endif
+ 	void saveScreenshot();
+ 	void saveBufferContent(FrameBuffer * _pBuffer);
+ 	void saveBufferContent(graphics::ObjectHandle _fbo, CachedTexture *_pTexture);
+@@ -79,6 +82,9 @@
+ 	virtual bool _start() = 0;
+ 	virtual void _stop() = 0;
+ 	virtual void _restart() = 0;
++#ifdef OPENATM_N64_FRAME_TRACE
++	void _finishSwap();
++#endif
+ 	virtual void _swapBuffers() = 0;
+ 	virtual void _saveScreenshot() = 0;
+ 	virtual void _saveBufferContent(graphics::ObjectHandle _fbo, CachedTexture *_pTexture) = 0;
+--- a/GLideN64/src/DisplayWindow.cpp
++++ b/GLideN64/src/DisplayWindow.cpp
+@@ -7,6 +7,9 @@
+ #include "DisplayWindow.h"
+ #include "PluginAPI.h"
+ #include "FrameBuffer.h"
++#ifdef OPENATM_N64_FRAME_TRACE
++#include "Graphics/OpenGLContext/ThreadedOpenGl/opengl_Wrapper.h"
++#endif
+ 
+ bool DisplayWindow::start()
+ {
+@@ -61,6 +64,20 @@
+ 	m_drawer.drawOSD();
+ 	m_drawer.clearStatistics();
+ 	_swapBuffers();
++#ifdef OPENATM_N64_FRAME_TRACE
++	_finishSwap();
++}
++
++void DisplayWindow::repeatBuffers()
++{
++	m_drawer.clearStatistics();
++	opengl::FunctionWrapper::CoreVideo_GL_RepeatBuffers();
++	_finishSwap();
++}
++
++void DisplayWindow::_finishSwap()
++{
++#endif
+ 	if (!RSP.LLE) {
+ 		if ((config.generalEmulation.hacks & hack_doNotResetOtherModeL) == 0)
+ 			gDP.otherMode.l = 0;
+--- a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_Wrapper.h
++++ b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_Wrapper.h
+@@ -217,6 +217,9 @@
+ 		static void CoreVideo_GL_SetAttribute(m64p_GLattr attribute, int value);
+ 		static void CoreVideo_GL_GetAttribute(m64p_GLattr attribute, int *value);
+ 		static void CoreVideo_GL_SwapBuffers();
++#ifdef OPENATM_N64_FRAME_TRACE
++		static void CoreVideo_GL_RepeatBuffers();
++#endif
+ #else
+ 		//Windows GL context functions
+ 		static bool windowsStart();
+--- a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_Wrapper.cpp
++++ b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_Wrapper.cpp
+@@ -1684,6 +1684,19 @@
+ 		else
+ 			CoreVideoGLGetAttributeCommand::get(attribute, value)->performCommandSingleThreaded();
+ 	}
++
++#ifdef OPENATM_N64_FRAME_TRACE
++	void FunctionWrapper::CoreVideo_GL_RepeatBuffers()
++	{
++		WaitForSwapBuffersQueued();
++		++m_swapBuffersQueued;
++		auto command = CoreVideoGLSwapBuffersCommand::get([]{ ReduceSwapBuffersQueued(); }, true);
++		if (m_threaded_wrapper)
++			executeCommand(std::move(command));
++		else
++			command->performCommandSingleThreaded();
++	}
++#endif
+ 
+ 	void FunctionWrapper::CoreVideo_GL_SwapBuffers()
+ 	{
+--- a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_WrappedFunctions.h
++++ b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_WrappedFunctions.h
+@@ -5301,11 +5301,18 @@
+ 	{
+ 	}
+ 
+-	static std::shared_ptr<OpenGlCommand> get(std::function<void()> swapBuffersCallback)
++	static std::shared_ptr<OpenGlCommand> get(std::function<void()> swapBuffersCallback
++#ifdef OPENATM_N64_FRAME_TRACE
++		, bool repeat = false
++#endif
++	)
+ 	{
+ 		static int poolId = OpenGlCommandPool::get().getNextAvailablePool();
+ 		auto ptr = getFromPool<CoreVideoGLSwapBuffersCommand>(poolId);
+ 		ptr->set(swapBuffersCallback);
++#ifdef OPENATM_N64_FRAME_TRACE
++		ptr->m_repeat = repeat;
++#endif
+ 		return ptr;
+ 	}
+ 
+@@ -5314,7 +5321,11 @@
+ #ifndef __LIBRETRO__
+ 		::CoreVideo_GL_SwapBuffers();
+ #else
++#ifdef OPENATM_N64_FRAME_TRACE
++		libretro_swap_buffer = !m_repeat;
++#else
+ 		libretro_swap_buffer = true;
++#endif
+ 		if(EnableThreadedRenderer)
+ 		{
+ 			co_switch(retro_thread);
+@@ -5330,6 +5341,9 @@
+ 	}
+ 
+ 	std::function<void()> m_swapBuffersCallback;
++#ifdef OPENATM_N64_FRAME_TRACE
++	bool m_repeat = false;
++#endif
+ };
+ #else
+ 	//Zilmar API functions
+--- a/GLideN64/src/FrameBuffer.cpp
++++ b/GLideN64/src/FrameBuffer.cpp
+@@ -2,6 +2,11 @@
+ #include <math.h>
+ #include <algorithm>
+ #include <vector>
++#ifdef OPENATM_N64_FRAME_TRACE
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#endif
+ #include "FrameBuffer.h"
+ #include <framebuffer-validity.h>
+ #include "DepthBuffer.h"
+@@ -636,6 +641,11 @@
+ 	return frameBufferList;
+ }
+ 
++#ifdef OPENATM_N64_FRAME_TRACE
++extern "C" bool n64_can_repeat_vi();
++static std::array<u32, 27> previousPresentation{};
++#endif
++
+ void FrameBufferList::init()
+ {
+ 	 m_pCurrent = nullptr;
+@@ -644,6 +654,9 @@
+ 	 m_prevColorImageHeight = 0;
+ 	 m_overscan.init();
+ 	 m_rdpUpdate.init();
++#ifdef OPENATM_N64_FRAME_TRACE
++	 previousPresentation = {};
++#endif
+ }
+ 
+ void FrameBufferList::destroy() {
+@@ -1463,6 +1476,13 @@
+ 
+ void FrameBufferList::renderBuffer()
+ {
++#ifdef OPENATM_N64_FRAME_TRACE
++	static const bool reuse = std::getenv("OPENATM_N64_REUSE_VI") != nullptr;
++	const auto previous = previousPresentation;
++	previousPresentation = {};
++	std::array<u32, 27> presentation{};
++	static const bool traceRepeat = std::getenv("OPENATM_N64_TRACE_VI_REUSE") != nullptr;
++#endif
+ 	if (g_debugger.isDebugMode()) {
+ 		g_debugger.draw();
+ 		return;
+@@ -1546,6 +1566,42 @@
+ 		dstY1 = dstY0 + static_cast<s32>(rdpRes.vi_vres);
+ 		srcY1 = srcY0 + srcHeight;
+ 	}
++#ifdef OPENATM_N64_FRAME_TRACE
++	// Repeat only a retained progressive scanout with the same source and VI geometry.
++	if (traceRepeat) {
++		std::fprintf(stderr, "N64_VI count=%u origin=%x fbo=%u recorded=%u next=%u cfb=%u fbinfo=%u fromram=%u depth=%u clear=%u canrepeat=%u status=%x changed=%u gdp=%u cpufb=%u\n",
++			wnd.getBuffersSwapCount(), rdpRes.vi_origin, u32(pBuffer->m_FBO), pBuffer->m_swapCount,
++			pNextBuffer != nullptr, pBuffer->m_cfb, FBInfo::fbInfo.isSupported(), config.frameBufferEmulation.copyFromRDRAM,
++			config.frameBufferEmulation.copyDepthToMainDepthBuffer, config.frameBufferEmulation.forceDepthBufferClear,
++			n64_can_repeat_vi(), *REG.VI_STATUS, pBuffer->m_changed, gDP.colorImage.changed,
++			(gDP.changed & CHANGED_CPU_FB_WRITE) != 0);
++	}
++	if (reuse && n64_can_repeat_vi() && pNextBuffer == nullptr && !pBuffer->m_cfb &&
++		!FBInfo::fbInfo.isSupported() && !config.frameBufferEmulation.copyFromRDRAM &&
++		!config.frameBufferEmulation.copyDepthToMainDepthBuffer && !config.frameBufferEmulation.forceDepthBufferClear &&
++		!config.video.multisampling && (*REG.VI_STATUS & VI_STATUS_TYPE_32) >= VI_STATUS_TYPE_16 &&
++		(*REG.VI_STATUS & VI_STATUS_SERRATE_ENABLED) == 0) {
++		presentation = {{1, rdpRes.vi_origin, u32(pBuffer->m_FBO), pBuffer->m_swapCount,
++			*REG.VI_STATUS, *REG.VI_WIDTH, *REG.VI_X_SCALE, *REG.VI_Y_SCALE, *REG.VI_H_START, *REG.VI_V_START,
++			rdpRes.vi_ispal, rdpRes.vi_lowerfield, rdpRes.vi_minhpass, rdpRes.vi_maxhpass, rdpRes.vi_h_start,
++			u32(srcWidth), u32(srcY0), u32(srcY1), u32(dstY0), u32(dstY1), u32(XoffsetLeft), u32(XoffsetRight),
++			wnd.getScreenWidth(), wnd.getScreenHeight(), wnd.getWidth(), wnd.getHeight(), wnd.getHeightOffset()}};
++		if (traceRepeat) {
++			for (size_t i = 0; i < presentation.size(); ++i) {
++				if (presentation[i] != previous[i])
++					std::fprintf(stderr, "N64_VI_DIFF index=%zu old=%x new=%x\n", i, previous[i], presentation[i]);
++			}
++		}
++		// The RDP may already be filling the next buffer in a triple-buffered game.
++		if (presentation == previous && !pBuffer->m_changed &&
++			(!gDP.colorImage.changed || m_pCurrent != pBuffer) &&
++			(gDP.changed & CHANGED_CPU_FB_WRITE) == 0) {
++			previousPresentation = presentation;
++			wnd.repeatBuffers();
++			return;
++		}
++	}
++#endif
+ 	PostProcessor & postProcessor = PostProcessor::get();
+ 	FrameBuffer * pFilteredBuffer = pBuffer;
+ 	for (const auto & f : postProcessor.getPostprocessingList())
+@@ -1668,6 +1724,9 @@
+ 	gfxContext.bindFramebuffer(bufferTarget::READ_FRAMEBUFFER, ObjectHandle::defaultFramebuffer);
+ 	m_overscan.draw(vFullHeight, rdpRes.vi_ispal);
+ 
++#ifdef OPENATM_N64_FRAME_TRACE
++	previousPresentation = presentation;
++#endif
+ 	wnd.swapBuffers();
+ 	if (m_pCurrent != nullptr) {
+ 		gfxContext.bindFramebuffer(bufferTarget::DRAW_FRAMEBUFFER, m_pCurrent->m_FBO);
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -2087,6 +2087,14 @@
+     }
+ }
+ 
++#ifdef OPENATM_N64_FRAME_TRACE
++bool n64_can_repeat_vi(void)
++{
++    bool can_dupe = false;
++    return EnableFrameDuping && environ_cb(RETRO_ENVIRONMENT_GET_CAN_DUPE, &can_dupe) && can_dupe;
++}
++#endif
++
+ void retro_reset (void)
+ {
+     CoreDoCommand(M64CMD_RESET, 0, (void*)0);

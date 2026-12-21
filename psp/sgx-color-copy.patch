@@ -1,0 +1,141 @@
+--- a/Common/GPU/OpenGL/GLQueueRunner.cpp
++++ b/Common/GPU/OpenGL/GLQueueRunner.cpp
+@@ -1519,6 +1519,17 @@
+ 
+ 	GLRFramebuffer *src = step.copy.src;
+ 	GLRFramebuffer *dst = step.copy.dst;
++
++	if (step.copy.fromFramebuffer) {
++		_assert_(src != dst && step.copy.aspectMask == GL_COLOR_BUFFER_BIT);
++		fbo_bind_fb_target(true, src->handle);
++		glActiveTexture(GL_TEXTURE0);
++		glBindTexture(GL_TEXTURE_2D, dst->color_texture.texture);
++		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, dstPos.x, dstPos.y, srcRect.x, srcRect.y, srcRect.w, srcRect.h);
++		glBindTexture(GL_TEXTURE_2D, 0);
++		CHECK_GL_ERROR_IF_DEBUG();
++		return;
++	}
+ 
+ 	int srcLevel = 0;
+ 	int dstLevel = 0;
+--- a/Common/GPU/OpenGL/GLQueueRunner.h
++++ b/Common/GPU/OpenGL/GLQueueRunner.h
+@@ -325,6 +325,7 @@
+ 			GLRect2D srcRect;
+ 			GLOffset2D dstPos;
+ 			int aspectMask;
++			bool fromFramebuffer;
+ 		} copy;
+ 		struct {
+ 			GLRFramebuffer *src;
+--- a/Common/GPU/OpenGL/GLRenderManager.cpp
++++ b/Common/GPU/OpenGL/GLRenderManager.cpp
+@@ -261,13 +261,14 @@
+ 	curRenderStep_->dependencies.insert(fb);
+ }
+ 
+-void GLRenderManager::CopyFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLRFramebuffer *dst, GLOffset2D dstPos, int aspectMask, const char *tag) {
++void GLRenderManager::CopyFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLRFramebuffer *dst, GLOffset2D dstPos, int aspectMask, const char *tag, bool fromFramebuffer) {
+ 	GLRStep *step = new GLRStep{ GLRStepType::COPY };
+ 	step->copy.srcRect = srcRect;
+ 	step->copy.dstPos = dstPos;
+ 	step->copy.src = src;
+ 	step->copy.dst = dst;
+ 	step->copy.aspectMask = aspectMask;
++	step->copy.fromFramebuffer = fromFramebuffer;
+ 	step->dependencies.insert(src);
+ 	step->tag = tag;
+ 	bool fillsDst = dst && srcRect.x == 0 && srcRect.y == 0 && srcRect.w == dst->width && srcRect.h == dst->height;
+--- a/Common/GPU/OpenGL/GLRenderManager.h
++++ b/Common/GPU/OpenGL/GLRenderManager.h
+@@ -404,7 +404,7 @@
+ 	bool CopyFramebufferToMemory(GLRFramebuffer *src, int aspectBits, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, Draw::ReadbackMode mode, const char *tag);
+ 	void CopyImageToMemorySync(GLRTexture *texture, int mipLevel, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, const char *tag);
+ 
+-	void CopyFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLRFramebuffer *dst, GLOffset2D dstPos, int aspectMask, const char *tag);
++	void CopyFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLRFramebuffer *dst, GLOffset2D dstPos, int aspectMask, const char *tag, bool fromFramebuffer = false);
+ 	void BlitFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLRFramebuffer *dst, GLRect2D dstRect, int aspectMask, bool filter, const char *tag);
+ 
+ 	// Takes ownership of data if deleteData = true.
+--- a/Common/GPU/OpenGL/thin3d_gl.cpp
++++ b/Common/GPU/OpenGL/thin3d_gl.cpp
+@@ -1,4 +1,5 @@
+ #include <cstdio>
++#include <cstdlib>
+ #include <vector>
+ #include <string>
+ #include <map>
+@@ -380,6 +381,7 @@
+ 	void UpdateTextureLevels(Texture *texture, const uint8_t **data, TextureCallback initDataCallback, int numLevels) override;
+ 
+ 	void CopyFramebufferImage(Framebuffer *src, int level, int x, int y, int z, Framebuffer *dst, int dstLevel, int dstX, int dstY, int dstZ, int width, int height, int depth, Aspect aspects, const char *tag) override;
++	bool TryCopyFramebufferColorToTexture(Framebuffer *src, Framebuffer *dst, int x, int y, int width, int height) override;
+ 	bool BlitFramebuffer(Framebuffer *src, int srcX1, int srcY1, int srcX2, int srcY2, Framebuffer *dst, int dstX1, int dstY1, int dstX2, int dstY2, Aspect aspects, FBBlitFilter filter, const char *tag) override;
+ 	bool CopyFramebufferToMemory(Framebuffer *src, Aspect channelBits, int x, int y, int w, int h, Draw::DataFormat format, void *pixels, int pixelStride, ReadbackMode mode, const char *tag) override;
+ 
+@@ -1618,6 +1620,20 @@
+ 	renderManager_.CopyFramebuffer(src->framebuffer_, GLRect2D{ srcX, srcY, width, height }, dst->framebuffer_, GLOffset2D{ dstX, dstY }, glAspect, tag);
+ }
+ 
++bool OpenGLContext::TryCopyFramebufferColorToTexture(Framebuffer *fbsrc, Framebuffer *fbdst, int x, int y, int width, int height) {
++	static const bool enabled = std::getenv("OPENATM_PSP_SGX_COLOR_COPY") != nullptr;
++	if (!enabled || !gl_extensions.IsGLES || gl_extensions.GLES3 || gl_extensions.gpuVendor != GPU_VENDOR_IMGTEC || caps_.framebufferCopySupported)
++		return false;
++
++	auto *src = static_cast<OpenGLFramebuffer *>(fbsrc)->framebuffer_;
++	auto *dst = static_cast<OpenGLFramebuffer *>(fbdst)->framebuffer_;
++	_dbg_assert_(src != dst && x >= 0 && y >= 0 && width > 0 && height > 0);
++	_dbg_assert_(x + width <= src->width && y + height <= src->height);
++	_dbg_assert_(x + width <= dst->width && y + height <= dst->height);
++	renderManager_.CopyFramebuffer(src, { x, y, width, height }, dst, { x, y }, GL_COLOR_BUFFER_BIT, "CopyFBForColorTexture", true);
++	return true;
++}
++
+ bool OpenGLContext::BlitFramebuffer(Framebuffer *fbsrc, int srcX1, int srcY1, int srcX2, int srcY2, Framebuffer *fbdst, int dstX1, int dstY1, int dstX2, int dstY2, Aspect aspects, FBBlitFilter linearFilter, const char *tag) {
+ 	OpenGLFramebuffer *src = (OpenGLFramebuffer *)fbsrc;
+ 	OpenGLFramebuffer *dst = (OpenGLFramebuffer *)fbdst;
+--- a/Common/GPU/thin3d.h
++++ b/Common/GPU/thin3d.h
+@@ -787,6 +787,7 @@
+ 	virtual void UpdateTextureLevels(Texture *texture, const uint8_t **data, TextureCallback initDataCallback, int numLevels) = 0;
+ 
+ 	virtual void CopyFramebufferImage(Framebuffer *src, int level, int x, int y, int z, Framebuffer *dst, int dstLevel, int dstX, int dstY, int dstZ, int width, int height, int depth, Aspect aspects, const char *tag) = 0;
++	virtual bool TryCopyFramebufferColorToTexture(Framebuffer *, Framebuffer *, int, int, int, int) { return false; }
+ 	virtual bool BlitFramebuffer(Framebuffer *src, int srcX1, int srcY1, int srcX2, int srcY2, Framebuffer *dst, int dstX1, int dstY1, int dstX2, int dstY2, Aspect aspects, FBBlitFilter filter, const char *tag) = 0;
+ 
+ 	// If the backend doesn't support old data, it's "OK" to block.
+--- a/GPU/Common/FramebufferManagerCommon.cpp
++++ b/GPU/Common/FramebufferManagerCommon.cpp
+@@ -43,6 +43,8 @@
+ static size_t FormatFramebufferName(const VirtualFramebuffer *vfb, char *tag, size_t len) {
+ 	return snprintf(tag, len, "FB_%08x_%08x_%dx%d_%s", vfb->fb_address, vfb->z_address, vfb->bufferWidth, vfb->bufferHeight, GeBufferFormatToString(vfb->fb_format));
+ }
++
++static constexpr char COLOR_TEXTURE_COPY[] = "CopyFBForColorTexture";
+ 
+ FramebufferManagerCommon::FramebufferManagerCommon(Draw::DrawContext *draw)
+ 	: draw_(draw), draw2D_(draw_) {
+@@ -1356,7 +1358,7 @@
+ 		if (x != 0 || y != 0 || w < src->drawnWidth || h < src->drawnHeight) {
+ 			*partial = true;
+ 		}
+-		BlitFramebuffer(dst, x, y, src, x, y, w, h, 0, RASTER_COLOR, "CopyFBForColorTexture");
++		BlitFramebuffer(dst, x, y, src, x, y, w, h, 0, RASTER_COLOR, COLOR_TEXTURE_COPY);
+ 	}
+ }
+ 
+@@ -3560,6 +3562,14 @@
+ 		return;
+ 	}
+ 
++	if (tag == COLOR_TEXTURE_COPY && src->fbo != dst->fbo && src->fbo->MultiSampleLevel() == 0 && dst->fbo->MultiSampleLevel() == 0 &&
++		srcX1 == dstX1 && srcY1 == dstY1 && srcX2 == dstX2 && srcY2 == dstY2 &&
++		srcX1 >= 0 && srcY1 >= 0 && srcX2 > srcX1 && srcY2 > srcY1 &&
++		srcX2 <= std::min(src->renderWidth, dst->renderWidth) && srcY2 <= std::min(src->renderHeight, dst->renderHeight) &&
++		draw_->TryCopyFramebufferColorToTexture(src->fbo, dst->fbo, srcX1, srcY1, srcX2 - srcX1, srcY2 - srcY1)) {
++		return;
++	}
++
+ 	if (useCopy) {
+ 		// glBlitFramebuffer can clip, but glCopyImageSubData is more restricted.
+ 		// In case the src goes outside, we just skip the optimization in that case.

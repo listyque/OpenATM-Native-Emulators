@@ -1,0 +1,1568 @@
+--- a/Common/File/DirListing.cpp
++++ b/Common/File/DirListing.cpp
+@@ -317,7 +317,7 @@
+ 	fileInfo->ctime = file_info.st_birthtime;
+ #else
+ 	fileInfo->ctime = file_info.st_ctime;
+-#if defined(__linux__) && !defined(__ANDROID__) && defined(STATX_BTIME)
++#if defined(__linux__) && !defined(__ANDROID__) && defined(STATX_BTIME) && !defined(OPENATM_PSP_LEGACY_STAT)
+ 	struct statx stx;
+ 	if (statx(AT_FDCWD, path.c_str(), 0, STATX_BTIME, &stx) == 0 && (stx.stx_mask & STATX_BTIME)) {
+ 		fileInfo->ctime = stx.stx_btime.tv_sec;
+--- a/libretro/LibretroGraphicsContext.cpp
++++ b/libretro/LibretroGraphicsContext.cpp
+@@ -120,7 +120,7 @@
+ #endif
+ #endif // !PPSSPP_PLATFORM(SWITCH)
+ 
+-	if (preferred == RETRO_HW_CONTEXT_DUMMY || preferred == RETRO_HW_CONTEXT_OPENGL || preferred == RETRO_HW_CONTEXT_OPENGLES3) {
++	if (preferred == RETRO_HW_CONTEXT_DUMMY || preferred == RETRO_HW_CONTEXT_OPENGL || preferred == RETRO_HW_CONTEXT_OPENGLES2 || preferred == RETRO_HW_CONTEXT_OPENGLES3) {
+ 		ctx = new LibretroGLContext();
+ 
+ 		if (ctx->InitAPI(nullptr, nullptr, &errorMessage)) {
+@@ -157,10 +157,7 @@
+ 	}
+ #endif
+ 
+-   // End of the line.
+-	ctx = new LibretroSoftwareContext();
+-	ctx->InitAPI(nullptr, nullptr, &errorMessage);
+-	return ctx;
++   return nullptr;
+ }
+ 
+ std::vector<u32> ConvertFramebufferForLibretro(const GPUDebugBuffer *buffer, u32 stride, u32 h) {
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -1,3 +1,5 @@
++#include "Core/MIPS/JitCommon/JitProfiler.h"
++#include "Common/Profiler/OpenATMVersionProfile.h"
+ #ifdef __SWITCH2__
+ #include "Common/CodeBlock.h"
+ #endif
+@@ -526,11 +528,29 @@
+ 
+ extern int DefaultDepthRaster();
+ 
++void OpenATMSetEffects(unsigned mask);
++void OpenATMReportEffects();
++
+ static void check_variables(CoreParameter &coreParam)
+ {
+    check_dynamic_variables(coreParam);
+ 
+    struct retro_variable var = {0};
++#if defined(USING_GLES2)
++   unsigned openATMDisabledEffects = 0;
++   retro_variable openATMPreset = {"ppsspp_openatm_graphics_quality", nullptr};
++   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &openATMPreset) && openATMPreset.value &&
++       !strcmp(openATMPreset.value, "Low"))
++      openATMDisabledEffects = 7;
++   const char *effectOptions[] = {"ppsspp_openatm_bloom", "ppsspp_openatm_transparency", "ppsspp_openatm_shadows"};
++   for (unsigned i = 0; i < 3; ++i)
++   {
++      retro_variable effect = { effectOptions[i], nullptr };
++      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &effect) && effect.value && !strcmp(effect.value, "disabled"))
++         openATMDisabledEffects |= 1U << i;
++   }
++   OpenATMSetEffects(openATMDisabledEffects);
++#endif
+    std::string sTextureShaderName_prev;
+    int iInternalResolution_prev;
+    int iTexScalingType_prev;
+@@ -1426,6 +1446,7 @@
+ 
+    static std::thread emuThread;
+    static void EmuFrame() {
++      OpenATMVersionProfile::ProducerFrame versionFrame;
+       ctx->SetRenderTarget();
+       Draw::DrawContext *draw = ctx->GetDrawContext();
+       if (draw) {
+@@ -1449,6 +1470,7 @@
+          break;
+       }
+ 
++      versionFrame.Workload(gpuStats.perFrame.numDrawCalls, gpuStats.perFrame.numVertsSubmitted);
+       if (gpu) {
+          gpu->EndHostFrame();
+          if (draw) {
+@@ -1490,6 +1512,8 @@
+                sleep_ms(1, "libretro-paused");
+                break;
+             case EmuThreadState::QUIT_REQUESTED:
++               if (std::getenv("OPENATM_PSP_TEST_JIT_PROFILE"))
++                  JitProfiler::Stop();
+                ctx->NotifyEmuThreadExit();
+                emuThreadState = EmuThreadState::STOPPED;
+                return;
+@@ -1588,6 +1612,7 @@
+ }
+ 
+ bool retro_load_game(const struct retro_game_info *game) {
++   OpenATMVersionProfile::Reset();
+    retro_pixel_format fmt = retro_pixel_format::RETRO_PIXEL_FORMAT_XRGB8888;
+    if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &fmt)) {
+       ERROR_LOG(Log::System, "XRGB8888 is not supported.\n");
+@@ -1597,6 +1622,10 @@
+    retro_check_backend();
+ 
+    ctx       = LibretroGraphicsContext::CreateGraphicsContext();
++   if (!ctx) {
++      ERROR_LOG(Log::System, "Could not initialize the PPSSPP hardware graphics context");
++      return false;
++   }
+ 
+    INFO_LOG(Log::System, "Using %s backend", ctx->Ident());
+ 
+@@ -1617,6 +1646,8 @@
+    coreParam.graphicsContext = ctx;
+    coreParam.gpuCore         = ctx->GetGPUCore();
+    check_variables(coreParam);
++   if (const char *jitProfile = std::getenv("OPENATM_PSP_TEST_JIT_PROFILE"))
++      g_Config.sJitProfileFile = jitProfile;
+ 
+    // TODO: OpenGL goes black when inited with software rendering,
+    // therefore start without, set back after init, and reset.
+@@ -1672,9 +1703,14 @@
+       Libretro::EmuThreadStop();
+    }
+ 
++   OpenATMVersionProfile::Report([](const char *fmt, auto... args) { log_cb(RETRO_LOG_INFO, fmt, args...); });
++
+ 	{
++		OpenATMReportEffects();
+ 		ScopedContextLock contextLock;
+-		Libretro::FinishPendingBoot();
++		// The frontend may already have destroyed the graphics context.
++		// PSP_Shutdown joins the loader without creating a GPU during close.
++		Libretro::g_pendingBoot = false;
+ 		// A failed boot has already shut down.
+ 		if (PollBootState() != BootState::Off)
+ 			PSP_Shutdown(true);
+@@ -1889,6 +1925,7 @@
+ 
+    VsyncSwapIntervalDetect();
+    ctx->SwapBuffers();
++   OpenATMVersionProfile::Present();
+    upload_output_audio_buffer();
+ }
+ 
+@@ -1960,6 +1997,10 @@
+    SaveState::SaveStart state;
+    bool retVal = CChunkFileReader::LoadPtr((u8 *)data, size, state, &errorString)
+       == CChunkFileReader::ERROR_NONE;
++   if (std::getenv("OPENATM_PSP_VERSION_PROFILE")) {
++      log_cb(RETRO_LOG_INFO, "PSP_VERSION_STATE loaded=%d cpu_core=%d\n", retVal, (int)PSP_CoreParameter().cpuCore);
++      if (retVal) OpenATMVersionProfile::AcceptState();
++   }
+ 
+    if (useEmuThread)
+       EmuThreadStart();
+--- a/Core/HW/Display.cpp
++++ b/Core/HW/Display.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ // Copyright (c) 2012- PPSSPP Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -116,6 +117,10 @@
+ 	}
+ 
+ 	if (now >= lastFpsTime + 1.0) {
++		static const bool timing = std::getenv("OPENATM_PSP_TIMING") != nullptr;
++		if (timing)
++			INFO_LOG(Log::sceDisplay, "PPSSPP_TIMING seconds=%.3f vblanks=%d changed=%d",
++				now - lastFpsTime, numVBlanks - lastFpsFrame, actualFlips - lastActualFlips);
+ 		double frames = (numVBlanks - lastFpsFrame);
+ 		actualFps = (float)(actualFlips - lastActualFlips);
+ 
+--- a/GPU/GLES/DrawEngineGLES.cpp
++++ b/GPU/GLES/DrawEngineGLES.cpp
+@@ -1,3 +1,10 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
++#include <array>
++#include <atomic>
++#include <cstdlib>
++#include <set>
++#include "Core/ELF/ParamSFO.h"
++#include "Common/GPU/OpenGL/GLFeatures.h"
+ // Copyright (c) 2012- PPSSPP Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -229,10 +236,127 @@
+ 	}
+ }
+ 
++static std::atomic<unsigned> openATMEffectMask;
++static unsigned openATMDropped[3]{};
++static uint64_t openATMHardwareVertices;
++#if defined(__LIBRETRO__) && defined(__linux__)
++static unsigned openATMSpartaCopies[3]{};
++static bool openATMSpartaAtlasDrawSkipped;
++
++bool OpenATMSpartaLowCopies() {
++	static const bool keepCopies = std::getenv("OPENATM_PSP_KEEP_COPIES") != nullptr;
++	return !keepCopies && openATMEffectMask.load(std::memory_order_relaxed) == 7 &&
++		gl_extensions.IsGLES && !gl_extensions.GLES3 && gl_extensions.gpuVendor == GPU_VENDOR_IMGTEC &&
++		g_paramSFO.GetDiscID() == "UCES01473";
++}
++
++bool OpenATMSpartaAlphaThreshold() {
++	static const bool enabled = std::getenv("OPENATM_PSP_SGX_ALPHA_THRESHOLD") != nullptr;
++	return enabled && gstate_c.Use(GPU_USE_FRAGMENT_TEST_CACHE) && gstate.getAlphaTestMask() == 0xFF &&
++		!gstate.isColorTestEnabled() && gstate.getAlphaTestFunction() >= GE_COMP_EQUAL &&
++		OpenATMSpartaLowCopies();
++}
++
++void OpenATMCountSpartaCopy(unsigned kind) {
++	++openATMSpartaCopies[kind];
++	if (kind == 2)
++		openATMSpartaAtlasDrawSkipped = true;
++}
++
++static bool OpenATMConsumeSpartaAtlasDraw() {
++	if (!openATMSpartaAtlasDrawSkipped)
++		return false;
++	openATMSpartaAtlasDrawSkipped = false;
++	gstate_c.Dirty(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS);
++	return true;
++}
++#endif
++
++void OpenATMSetEffects(unsigned mask) {
++	openATMEffectMask.store(mask, std::memory_order_relaxed);
++}
++
++void OpenATMReportEffects() {
++	if (std::getenv("OPENATM_PSP_VERSION_PROFILE")) {
++		INFO_LOG(Log::G3D, "PSP_VERTEX_PATH hardware_vertices=%llu", (unsigned long long)openATMHardwareVertices);
++		openATMHardwareVertices = 0;
++	}
++	INFO_LOG(Log::G3D, "OPENATM_EFFECTS bloom=%u transparency=%u shadows=%u",
++		openATMDropped[0], openATMDropped[1], openATMDropped[2]);
++	std::fill(std::begin(openATMDropped), std::end(openATMDropped), 0);
++#if defined(__LIBRETRO__) && defined(__linux__)
++	INFO_LOG(Log::G3D, "PSP_SPARTA_COPIES transfer=%u reinterpret=%u atlas=%u",
++		openATMSpartaCopies[0], openATMSpartaCopies[1], openATMSpartaCopies[2]);
++	std::fill(std::begin(openATMSpartaCopies), std::end(openATMSpartaCopies), 0);
++	openATMSpartaAtlasDrawSkipped = false;
++#endif
++}
++
++static bool OpenATMIsSpartaAtlas(const VirtualFramebuffer *framebuffer) {
++	return framebuffer && framebuffer->fb_address == 0x04162000 &&
++		framebuffer->bufferWidth == 864 && framebuffer->bufferHeight == 272;
++}
++
+ void DrawEngineGLES::Flush() {
++	OpenATMVersionProfile::Scope versionScope(OpenATMVersionProfile::Draw);
+ 	if (!numDrawVerts_) {
+ 		return;
+ 	}
++	const unsigned effects = openATMEffectMask.load(std::memory_order_relaxed);
++	const u32 colorAddress = gstate.getFrameBufRawAddress() | 0x04000000;
++	const bool textured = gstate.isTextureMapEnabled() && !gstate.isModeClear();
++	const bool world = !gstate.isModeThrough() && !gstate.isModeClear();
++	const bool noDepthWrite = !gstate.isDepthWriteEnabled();
++	const bool stencil = gstate.isStencilTestEnabled();
++	const bool alpha = gstate.isAlphaBlendEnabled();
++	const bool fixedBlend = alpha && gstate.getBlendEq() == GE_BLENDMODE_MUL_AND_ADD &&
++		gstate.getBlendFuncA() == GE_SRCBLEND_FIXA && gstate.getBlendFuncB() == GE_DSTBLEND_FIXB;
++	// The atlas also carries sharp content. Keep its clears and unweighted copies.
++	const bool atlasTarget = colorAddress == 0x04162000 || colorAddress == 0x04162400;
++	const bool weightedBlend = fixedBlend && (gstate.getFixA() != 0xFFFFFF || gstate.getFixB() != 0);
++	const bool spartaBloom = (effects & 1) && atlasTarget && weightedBlend && !gstate.isModeClear() &&
++		g_paramSFO.GetDiscID() == "UCES01473";
++	const bool shadowVolume = stencil && noDepthWrite && gstate.isDepthTestEnabled() &&
++		(gstate.getColorMask() & 0xFFFFFF) == 0xFFFFFF &&
++		(gstate.getStencilOpZFail() >= GE_STENCILOP_INCR ||
++		 gstate.getStencilOpZPass() >= GE_STENCILOP_INCR);
++	const bool shadowComposite = stencil && noDepthWrite && alpha &&
++		gstate.getBlendFuncA() == GE_SRCBLEND_FIXA && gstate.getFixA() == 0 &&
++		gstate.getBlendFuncB() == GE_DSTBLEND_FIXB && gstate.getFixB() != 0xFFFFFF;
++	// Ghost of Sparta packs four 64x64 projected masks side by side in its RGB565 target.
++	const bool spartaShadowMap = world && alpha && noDepthWrite && !textured && !stencil &&
++		colorAddress >= 0x04161800 && colorAddress <= 0x04161980 &&
++		(colorAddress - 0x04161800) % 0x80 == 0 && gstate.FrameBufFormat() == GE_FORMAT_565;
++	const bool spartaShadowBlend = gstate.isModeThrough() && textured && noDepthWrite && stencil && fixedBlend &&
++		(colorAddress == 0x04000000 || colorAddress == 0x0408c000) &&
++		gstate.getFixA() == 0x7f7f7f && gstate.getFixB() == 0x808080;
++	const bool shadow = (effects & 4) && !gstate.isModeClear() &&
++		((colorAddress == 0x04000000 && (shadowVolume || shadowComposite)) ||
++		 ((spartaShadowMap || spartaShadowBlend) && g_paramSFO.GetDiscID() == "UCES01473"));
++	const bool perspective = gstate.projMatrix[3] != 0.0f || gstate.projMatrix[7] != 0.0f ||
++		gstate.projMatrix[11] != 0.0f;
++	const bool sceneDepth = gstate.isDepthTestEnabled() && gstate.getDepthTestFunction() != GE_COMP_ALWAYS;
++	const bool translucent = (effects & 2) && world && perspective && sceneDepth && textured &&
++		alpha && noDepthWrite && !stencil;
++
++	static const bool traceEffects = std::getenv("OPENATM_PSP_EFFECT_TRACE") != nullptr;
++	if (traceEffects && noDepthWrite && !gstate.isModeClear() && (stencil || alpha)) {
++		static std::set<std::array<u32, 7>> seen;
++		const std::array<u32, 7> state{{ colorAddress, gstate.blend & 0xFFFF, gstate.getFixA(),
++			gstate.getFixB(), gstate.getColorMask(), stencil ? gstate.stencilop & 0xFFFFFF : 0,
++			(u32)(world | (textured << 1) | (stencil << 2) | (alpha << 3)) }};
++		if (seen.size() < 128 && seen.insert(state).second)
++			INFO_LOG(Log::G3D, "OPENATM_DRAW target=%08x blend=%04x fixA=%06x fixB=%06x mask=%08x stencilOp=%06x flags=%x",
++				state[0], state[1], state[2], state[3], state[4], state[5], state[6]);
++	}
++
++	if (spartaBloom || shadow || translucent) {
++		++openATMDropped[spartaBloom ? 0 : shadow ? 2 : 1];
++		ResetAfterDrawInline();
++		gpuCommon_->NotifyFlush();
++		return;
++	}
++
+ 	PROFILE_THIS_SCOPE("flush");
+ 	FrameData &frameData = frameData_[render_->GetCurFrame()];
+ 	VShaderID vsid;
+@@ -261,6 +385,16 @@
+ 			useHWTransform = false;
+ 		}
+ 	}
++	// Isolate the ARMv7/GLES2 render path without changing the benchmark configuration.
++	static const bool bypassClip = std::getenv("OPENATM_PSP_TEST_NO_CLIP") != nullptr;
++	static const bool cpuTransform = std::getenv("OPENATM_PSP_TEST_CPU_TRANSFORM") != nullptr;
++	if (bypassClip) {
++		clipInfoFlags_ = ClipInfoFlags::Empty;
++		useHWTransform = CanUseHardwareTransform(prim);
++	}
++	if (cpuTransform) {
++		useHWTransform = false;
++	}
+ 	CheckSkinnedMinMaxZ(useHWTransform);
+ 	if (clipInfoFlags_ != lastClipInfoFlags_) {
+ 		ClipInfoFlags changed = (ClipInfoFlags)((u32)clipInfoFlags_ ^ (u32)lastClipInfoFlags_);
+@@ -302,13 +436,20 @@
+ 		int vertexCount;
+ 		int maxIndex;
+ 		bool useElements;
++		const auto decodeMesh = [&](u8 *dest) {
++			const auto mesh = DecodeVertsAndInds(dec_, dest);
++			prim = mesh.prim;
++			vertexCount = mesh.vertexCount;
++			maxIndex = mesh.maxIndex;
++			useElements = mesh.useElements;
++		};
+ 		if (cpuClip.active || (lastVType_ & GE_VTYPE_WEIGHT_MASK)) {
+ 			// If software skinning, or clipping on the CPU, we're predecoding into "decoded". So make sure we're done,
+ 			// then push that content.
+ 			if (cpuClip.active) {
+ 				DecodeClipCull(&cpuClip, &prim, &vertexCount, &maxIndex, &useElements);
+ 			} else {
+-				DecodeVerts(dec_, decoded_);
++				decodeMesh(decoded_);
+ 				cpuClip.numVerts = numDecodedVerts_;
+ 			}
+ 			uint32_t size = cpuClip.numVerts * cpuClip.fmt.stride;
+@@ -318,12 +459,9 @@
+ 			// Figure out how much pushbuffer space we need to allocate.
+ 			int vertsToDecode = ComputeNumVertsToDecode();
+ 			u8 *dest = (u8 *)frameData.pushVertex->Allocate(vertsToDecode * dec_->GetDecVtxFmt().stride, 4, &vertexBuffer, &vertexBufferOffset);
+-			DecodeVerts(dec_, dest);
+-		}
+-
+-		if (!cpuClip.active) {
+-			DecodeIndsAndGetData(&prim, &vertexCount, &maxIndex, &useElements, false);
+-		}
++			decodeMesh(dest);
++		}
++
+ 		gpuStats.perFrame.numVertsDrawn += vertexCount;
+ 
+ 		if (useElements && vertexCount > 0) {
+@@ -343,6 +481,15 @@
+ 
+ 		if (gstate_c.IsDirty(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS) && !gstate.isModeClear() && gstate.isTextureMapEnabled()) {
+ 			TextureApplyResult textureResult = textureCache_->ApplyTexture(true);
++#if defined(__LIBRETRO__) && defined(__linux__)
++			if (OpenATMConsumeSpartaAtlasDraw())
++				goto bail;
++#endif
++			if ((effects & 1) && fixedBlend && gstate.getFixB() == 0xFFFFFF && gstate.getFixA() != 0 &&
++				OpenATMIsSpartaAtlas(textureResult.framebuffer) && g_paramSFO.GetDiscID() == "UCES01473") {
++				++openATMDropped[0];
++				goto bail;
++			}
+ 			textureCache_->ApplySampler(textureResult, clipInfoFlags_ & ClipInfoFlags::FlatZ, false);
+ 			gstate_c.Clean(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS);
+ 		} else if (gstate.getTextureAddress(0) == (gstate.getFrameBufRawAddress() | 0x04000000)) {
+@@ -360,6 +507,9 @@
+ 			goto bail;
+ 		}
+ 
++		static const bool profileVertexPath = std::getenv("OPENATM_PSP_VERSION_PROFILE") != nullptr;
++		if (profileVertexPath)
++			openATMHardwareVertices += vertexCount;
+ 		GLRInputLayout *inputLayout = SetupDecFmtForDraw(cpuClip.fmt);
+ 		GLRBuffer *cpuLitBuffer = nullptr;
+ 		uint32_t cpuLitOffset = 0;
+@@ -425,6 +575,15 @@
+ 			gstate_c.Clean(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS);
+ 			gstate_c.dstSquared = false;
+ 			textureResult = textureCache_->ApplyTexture(true);
++#if defined(__LIBRETRO__) && defined(__linux__)
++			if (OpenATMConsumeSpartaAtlasDraw())
++				goto bail;
++#endif
++			if ((effects & 1) && fixedBlend && gstate.getFixB() == 0xFFFFFF && gstate.getFixA() != 0 &&
++				OpenATMIsSpartaAtlas(textureResult.framebuffer) && g_paramSFO.GetDiscID() == "UCES01473") {
++				++openATMDropped[0];
++				goto bail;
++			}
+ 			textureNeedsApply = true;
+ 		} else if (gstate.getTextureAddress(0) == (gstate.getFrameBufRawAddress() | 0x04000000)) {
+ 			// This catches the case of clearing a texture. (#10957)
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -435,6 +435,25 @@
+       BOOL_OPTIONS,
+       "disabled"
+    },
++#if defined(USING_GLES2)
++   {
++      "ppsspp_openatm_graphics_quality", "OpenATM: Graphics preset", NULL,
++      "Low disables bloom, translucent world layers and shadows. Custom uses their individual settings.", NULL,
++      "video", { {"Custom", NULL}, {"Low", NULL}, {NULL, NULL} }, "Custom"
++   },
++   {
++      "ppsspp_openatm_bloom", "OpenATM: Ghost of Sparta bloom", NULL,
++      "Draws the bloom atlas and composites it over the scene.", NULL, "video", BOOL_OPTIONS, "enabled"
++   },
++   {
++      "ppsspp_openatm_transparency", "OpenATM: Translucent world layers", NULL,
++      "Draws blended world textures without depth writes. HUD and depth-writing cutouts remain active.", NULL, "video", BOOL_OPTIONS, "enabled"
++   },
++   {
++      "ppsspp_openatm_shadows", "OpenATM: Shadows", NULL,
++      "Draws stencil volumes and the projected Ghost of Sparta shadow masks.", NULL, "video", BOOL_OPTIONS, "enabled"
++   },
++#endif
+    {
+       "ppsspp_inflight_frames",
+       "Buffer Graphics Commands",
+--- a/GPU/Common/TextureCacheCommon.cpp
++++ b/GPU/Common/TextureCacheCommon.cpp
+@@ -1,3 +1,6 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
++#include <cstdlib>
++#include "Core/ELF/ParamSFO.h"
+ // Copyright (c) 2013- PPSSPP Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -416,6 +419,7 @@
+ }
+ 
+ static u32 ComputeTextureHash(TextureReplacer &replacer, u32 addr, int bufw, int w, int h, bool swizzled, const TexCacheEntry *entry) {
++	OpenATMVersionProfile::Scope versionScope(OpenATMVersionProfile::Hash);
+ 	const GETextureFormat format = entry->format;
+ 	// Swizzled CLUT4 glyph atlases can fill below the visible UV range while remaining
+ 	// 512 pixels tall.  Hashing only maxSeenV rows misses those updates (#21980).
+@@ -446,6 +450,7 @@
+ 	// region than the start, e.g. a VRAM texture whose computed end reaches the base of RAM.
+ 	if (Memory::IsValidRange(addr, sizeInRAM)) {
+ 		gpuStats.perFrame.numTextureDataBytesHashed += sizeInRAM;
++		OpenATMVersionProfile::HashBytes(sizeInRAM);
+ 
+ 		// XXH3 is faster than StableQuickTexHash on ARM64 and doesn't collide the way it did (#8249).
+ 		// Texture replacement keeps its own hash setting above, so this doesn't affect texture packs.
+@@ -548,6 +553,7 @@
+ }
+ 
+ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
++	OpenATMVersionProfile::Scope versionScope(OpenATMVersionProfile::Texture);
+ 	u8 level = 0;
+ 	if (IsFakeMipmapChange()) {
+ 		level = std::max(0, gstate.getTexLevelOffset16() / 16);
+@@ -2452,6 +2458,14 @@
+ 		samplerKey = GetSamplingParams(maxLevel, result.texCacheEntry, flatZ, pixelMapped);
+ 	} else if (result.framebuffer) {
+ 		samplerKey = GetFramebufferSamplingParams(gstate, result.framebuffer->bufferWidth, result.framebuffer->bufferHeight, pixelMapped);
++		static const bool stockBloom = std::getenv("OPENATM_PSP_TEST_STOCK_BLOOM") != nullptr;
++		const auto *framebuffer = result.framebuffer;
++		if (!stockBloom && result.framebufferTextureChannel == RASTER_COLOR && !gstate.isTextureFormatIndexed() &&
++			framebuffer->fb_address == 0x04162000 && framebuffer->bufferWidth == 864 &&
++			framebuffer->bufferHeight == 272 && g_paramSFO.GetDiscID() == "UCES01473") {
++			samplerKey.minFilt = true;
++			samplerKey.magFilt = true;
++		}
+ 	} else {
+ 		samplerKey = GetSamplingParams(0, nullptr, flatZ, pixelMapped);
+ 	}
+--- a/Core/MIPS/MIPS.cpp
++++ b/Core/MIPS/MIPS.cpp
+@@ -1,3 +1,4 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
+ // Copyright (c) 2012- PPSSPP Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -520,6 +521,7 @@
+ 
+ // returns 1 if reached ticks limit
+ int MIPSState::RunLoopUntil(u64 globalTicks) {
++	OpenATMVersionProfile::Scope versionScope(OpenATMVersionProfile::Guest);
+ 	switch (PSP_CoreParameter().cpuCore) {
+ 	case CPUCore::JIT:
+ 	case CPUCore::JIT_IR:
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -1,3 +1,4 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
+ #include "ppsspp_config.h"
+ 
+ #include <algorithm>  // std::remove
+@@ -950,6 +951,7 @@
+ 
+ // This is now called when coreState == CORE_RUNNING_GE, in addition to from the various sceGe commands.
+ DLResult GPUCommon::ProcessDLQueue() {
++	OpenATMVersionProfile::Scope versionScope(OpenATMVersionProfile::Ge);
+ 	if (!resumingFromDebugBreak_) {
+ 		startingTicks = CoreTiming::GetTicks(currentMIPS);
+ 		cyclesExecuted = 0;
+--- a/Core/HLE/HLE.cpp
++++ b/Core/HLE/HLE.cpp
+@@ -1,3 +1,4 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
+ // Copyright (c) 2012- PPSSPP Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -1101,6 +1102,7 @@
+ }
+ 
+ static void CallSyscallWithFlags(MIPSState *mips, const HLEFunction *info) {
++	OpenATMVersionProfile::Scope versionScope(OpenATMVersionProfile::Hle);
+ 	// _dbg_assert_(g_stackSize == 0);
+ 	g_stackSize = 0;
+ 
+@@ -1141,6 +1143,7 @@
+ }
+ 
+ static void CallSyscallWithoutFlags(MIPSState *mips, const HLEFunction *info) {
++	OpenATMVersionProfile::Scope versionScope(OpenATMVersionProfile::Hle);
+ 	// _dbg_assert_(g_stackSize == 0);
+ 	g_stackSize = 0;
+ 
+--- a/Core/MIPS/IR/IRJit.cpp
++++ b/Core/MIPS/IR/IRJit.cpp
+@@ -1,3 +1,4 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
+ // Copyright (c) 2012- PPSSPP Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -361,6 +362,7 @@
+ }
+ 
+ void IRJit::Compile(u32 em_address) {
++	OpenATMVersionProfile::Scope versionScope(OpenATMVersionProfile::Compile);
+ 	_dbg_assert_(compilerEnabled_);
+ 
+ 	PROFILE_THIS_SCOPE("jitc");
+@@ -491,6 +493,7 @@
+ 	_dbg_assert_(!instructions.empty());
+ 	times.mipsInstructions += mipsBytes / 4;
+ 	times.irInstructions += instructions.size();
++	OpenATMVersionProfile::BlockInstructions(mipsBytes / 4, instructions.size());
+ 	const uint64_t backendStart = frontend_.LastEnd();
+ 	const double nanosPerTick = fast_ticks_to_nanos();
+ 
+--- a/Core/CoreTiming.cpp
++++ b/Core/CoreTiming.cpp
+@@ -1,3 +1,4 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
+ // Copyright (c) 2012- PPSSPP Project / Dolphin Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -460,6 +461,7 @@
+ }
+ 
+ void Advance(MIPSState *mips) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::Scheduler, OpenATMVersionProfile::Guest);
+ 	PROFILE_THIS_SCOPE("advance");
+ 	int cyclesExecuted = slicelength - mips->downcount;
+ 	RunOtherCPUs(cyclesExecuted);
+--- a/GPU/Common/SoftwareTransformCommon.cpp
++++ b/GPU/Common/SoftwareTransformCommon.cpp
+@@ -1,3 +1,4 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
+ // Copyright (c) 2013- PPSSPP Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -159,6 +160,8 @@
+ }
+ 
+ SoftwareTransformAction RunSoftwareTransform(SoftwareTransformParams &params, int prim, u32 vertType, const DecVtxFormat &decVtxFormat, int numDecodedVerts, int vertsSize, int vertexCount, u16 *&inds, int indsSize, SoftwareTransformResult *result) {
++	namespace Profile = OpenATMVersionProfile;
++	Profile::Scope detailScope((vertType & GE_VTYPE_THROUGH_MASK) ? Profile::Transform2D : Profile::Transform3D, Profile::Draw);
+ 	// These primitive are not handled.
+ 	_dbg_assert_(prim != GE_PRIM_KEEP_PREVIOUS && prim != GE_PRIM_TRIANGLE_FAN && prim != GE_PRIM_TRIANGLE_STRIP && prim != GE_PRIM_LINE_STRIP);
+ 
+@@ -772,6 +775,8 @@
+ }
+ 
+ static SoftwareTransformAction ProjectClipAndExpand(SoftwareTransformParams &params, int prim, int vertexCount, u32 vertType, u16 *&inds, int indsSize, int numDecodedVerts, int vertsSize, SoftwareTransformResult *result) {
++	namespace Profile = OpenATMVersionProfile;
++	Profile::Scope detailScope(Profile::ProjectAndClip, (vertType & GE_VTYPE_THROUGH_MASK) ? Profile::Transform2D : Profile::Transform3D);
+ 	TransformedVertex *transformed = params.transformed;
+ 	TransformedVertex *transformedExpanded = params.transformedExpanded;
+ 	bool throughmode = (vertType & GE_VTYPE_THROUGH_MASK) != 0;
+--- a/Core/MIPS/IR/IRFrontend.cpp
++++ b/Core/MIPS/IR/IRFrontend.cpp
+@@ -1,3 +1,4 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
+ // Copyright (c) 2012- PPSSPP Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -318,6 +319,7 @@
+ }
+ 
+ void IRFrontend::DoJit(u32 em_address, std::vector<IRInst> &instructions, u32 &mipsBytes, bool timePhases) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::MipsToIr, OpenATMVersionProfile::Compile);
+ 	const uint64_t start = timePhases ? time_now_fast_ticks() : 0;
+ 	js.cancel = false;
+ 	js.blockStart = em_address;
+--- a/Core/MIPS/IR/IRPassSimplify.cpp
++++ b/Core/MIPS/IR/IRPassSimplify.cpp
+@@ -1,3 +1,4 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
+ #include <algorithm>
+ #include <cstring>
+ #include <utility>
+@@ -110,6 +111,7 @@
+ }
+ 
+ bool IRApplyPasses(const IRPassFunc *passes, size_t c, const IRWriter &in, IRWriter &out, const IROptions &opts) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::IrPasses, OpenATMVersionProfile::MipsToIr);
+ 	bool logBlocks = false;
+ 
+ 	// The passes take turns writing to the two, which keep their capacity, also from block to block.
+--- a/Core/MIPS/IR/IRNativeCommon.cpp
++++ b/Core/MIPS/IR/IRNativeCommon.cpp
+@@ -1,3 +1,4 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
+ // Copyright (c) 2023- PPSSPP Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -160,6 +161,7 @@
+ // This is called from IR->JIT implementation to fall back to the IR interpreter for missing ops.
+ // Not fast.
+ uint32_t IRNativeBackend::DoIRInst(uint64_t value, MIPSState *mips) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::Fallback, OpenATMVersionProfile::Guest);
+ 	IRInst inst[2]{};
+ 	memcpy(&inst[0], &value, sizeof(value));
+ 	if constexpr (enableDebugStats)
+@@ -560,6 +562,7 @@
+ }
+ 
+ IRJit::CompileResult IRNativeJit::CompileTargetBlock(int block_num, const std::vector<IRInst> &instructions) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::ArmCode, OpenATMVersionProfile::Compile);
+ 	JitBlock *block = blocks_.GetBlock(block_num);
+ 	if (!backend_->CompileBlock(block_num, block->GetOriginalStart(), instructions.data(), (int)instructions.size()))
+ 		return CompileResult::CODE_FULL;
+@@ -601,9 +604,15 @@
+ 	}
+ 
+ 	if (profiling_) {
+-		if (!JitProfiler::IsRunning() && !JitProfiler::Start(50)) {
+-			WARN_LOG(Log::JIT, "JIT profiling isn't supported on this platform");
+-			profiling_ = false;
++		const bool matched = std::getenv("OPENATM_PSP_TEST_JIT_MATCHED") != nullptr;
++		if (matched && !OpenATMVersionProfile::WarmJitSamplingWindow()) {
++			JitProfiler::Stop();
++		} else {
++			const int samplePeriodUs = std::getenv("OPENATM_PSP_TEST_JIT_PROFILE") ? 2000 : 50;
++			if (!JitProfiler::IsRunning() && !JitProfiler::Start(samplePeriodUs)) {
++				WARN_LOG(Log::JIT, "JIT profiling isn't supported on this platform");
++				profiling_ = false;
++			}
+ 		}
+ 		CollectProfileSamples();
+ 	}
+--- a/Core/MIPS/MIPSTables.cpp
++++ b/Core/MIPS/MIPSTables.cpp
+@@ -1,3 +1,4 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
+ // Copyright (c) 2012- PPSSPP Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -1393,6 +1394,7 @@
+ 
+ // See the declaration comment in MIPSTables.h.
+ void CDECL MIPSInterpretTrampoline(u32 op, MIPSState *mips) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::Fallback, OpenATMVersionProfile::Guest);
+ 	MIPSInterpret(mips, MIPSOpcode(op));
+ }
+ 
+--- a/Core/MIPS/MIPSVFPUUtils.cpp
++++ b/Core/MIPS/MIPSVFPUUtils.cpp
+@@ -1,3 +1,4 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
+ // Copyright (c) 2012- PPSSPP Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -1892,10 +1893,12 @@
+ }
+ 
+ float vfpu_sin(float x) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::Vfpu, OpenATMVersionProfile::Guest);
+ 	return vfpu_float_from_bits(vfpu_sin_bits(vfpu_bits_from_float(x)));
+ }
+ 
+ float vfpu_cos(float x) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::Vfpu, OpenATMVersionProfile::Guest);
+ 	return vfpu_float_from_bits(vfpu_cos_bits(vfpu_bits_from_float(x)));
+ }
+ 
+@@ -1917,6 +1920,7 @@
+ }
+ 
+ double vfpu_sincos_packed(float a) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::Vfpu, OpenATMVersionProfile::Guest);
+ 	float s, c;
+ 	vfpu_sincos(a, s, c);
+ 	const uint64_t bits = ((uint64_t)vfpu_bits_from_float(c) << 32) | vfpu_bits_from_float(s);
+@@ -1949,6 +1953,7 @@
+ }
+ 
+ float vfpu_sqrt(float x) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::Vfpu, OpenATMVersionProfile::Guest);
+ 	uint32_t bits;
+ 	memcpy(&bits, &x, sizeof(bits));
+ 	if (vfpu_sqrt_is_fast(bits)) {
+@@ -1966,6 +1971,7 @@
+ }
+ 
+ float vfpu_rsqrt(float x) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::Vfpu, OpenATMVersionProfile::Guest);
+ 	uint32_t bits;
+ 	memcpy(&bits, &x, sizeof(bits));
+ 	if (vfpu_sqrt_is_fast(bits)) {
+@@ -1993,6 +1999,7 @@
+ }
+ 
+ float vfpu_asin(float x) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::Vfpu, OpenATMVersionProfile::Guest);
+ 	const uint32_t bits = vfpu_bits_from_float(x);
+ 	const uint32_t sign = bits & 0x80000000u;
+ 	const uint32_t abs = bits & 0x7FFFFFFFu;
+@@ -2041,6 +2048,7 @@
+ }
+ 
+ float vfpu_exp2(float x) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::Vfpu, OpenATMVersionProfile::Guest);
+ 	return vfpu_float_from_bits(vfpu_exp2_bits(vfpu_bits_from_float(x)));
+ }
+ 
+@@ -2086,10 +2094,12 @@
+ }
+ 
+ float vfpu_log2(float x) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::Vfpu, OpenATMVersionProfile::Guest);
+ 	return vfpu_float_from_bits(vfpu_log2_bits(vfpu_bits_from_float(x)));
+ }
+ 
+ float vfpu_rcp(float x) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::Vfpu, OpenATMVersionProfile::Guest);
+ 	uint32_t bits;
+ 	memcpy(&bits, &x, sizeof(bits));
+ 	if (vfpu_rcp_is_fast(bits)) {
+--- a/GPU/Common/VertexShaderGenerator.cpp
++++ b/GPU/Common/VertexShaderGenerator.cpp
+@@ -1,3 +1,4 @@
++#include <cstring>
+ // Copyright (c) 2012- PPSSPP Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -122,7 +123,12 @@
+ 	bool doShadeMapping = uvGenMode == GE_TEXMAP_ENVIRONMENT_MAP;
+ 
+ 	bool flatBug = bugs.Has(Draw::Bugs::BROKEN_FLAT_IN_SHADER) && g_Config.bVendorBugChecksEnabled;
+-	bool nanBug = bugs.Has(Draw::Bugs::BROKEN_NAN_IN_CONDITIONAL) && g_Config.bVendorBugChecksEnabled;
++	// SGX540 GLES2 discards visible 3D geometry with the shader's NaN range-cull path.
++	const bool sgx540NaNCulling = useHWTransform && ShaderLanguageIsOpenGL(compat.shaderLanguage) &&
++		gl_extensions.IsGLES && !gl_extensions.GLES3 && gl_extensions.gpuVendor == GPU_VENDOR_IMGTEC &&
++		std::strcmp(gl_extensions.model, "PowerVR SGX 540") == 0;
++	const bool nanBug = g_Config.bVendorBugChecksEnabled &&
++		(sgx540NaNCulling || bugs.Has(Draw::Bugs::BROKEN_NAN_IN_CONDITIONAL));
+ 
+ 	bool doFlatShading = id.Bit(VS_BIT_FLATSHADE) && !flatBug;
+ 
+--- a/Common/GPU/OpenGL/GLQueueRunner.h
++++ b/Common/GPU/OpenGL/GLQueueRunner.h
+@@ -367,6 +367,8 @@
+ 	void RunInitSteps(const FastVec<GLRInitStep> &steps, bool dryRun);
+ 
+ 	void RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &frameData, bool dryRun);
++	void RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &frameData, bool dryRun, bool retainSteps);
++	void RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &frameData, bool dryRun, bool retainSteps, uint64_t *completedNs);
+ 
+ 	void CreateDeviceObjects();
+ 	void DestroyDeviceObjects();
+--- a/Common/GPU/OpenGL/GLQueueRunner.cpp
++++ b/Common/GPU/OpenGL/GLQueueRunner.cpp
+@@ -9,6 +9,7 @@
+ #include "Common/Log.h"
+ #include "Common/LogReporting.h"
+ #include "Common/MemoryUtil.h"
++#include "Common/TimeUtil.h"
+ #include "Common/StringUtils.h"
+ #include "Common/Data/Convert/SmallDataConvert.h"
+ 
+@@ -666,6 +667,14 @@
+ }
+ 
+ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &frameData, bool dryRun) {
++	RunSteps(steps, frameData, dryRun, false);
++}
++
++void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &frameData, bool dryRun, bool retainSteps) {
++	RunSteps(steps, frameData, dryRun, retainSteps, nullptr);
++}
++
++void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &frameData, bool dryRun, bool retainSteps, uint64_t *completedNs) {
+ 	if (dryRun) {
+ 		// Dry run
+ 		for (size_t i = 0; i < steps.size(); i++) {
+@@ -718,6 +727,7 @@
+ 	size_t renderCount = 0;
+ 	for (size_t i = 0; i < steps.size(); i++) {
+ 		GLRStep &step = *steps[i];
++		const uint64_t start = completedNs ? time_now_raw() : 0;
+ 
+ #if !defined(USING_GLES2)
+ 		if (useDebugGroups_)
+@@ -765,7 +775,12 @@
+ 		if (frameData.profile.enabled) {
+ 			frameData.profile.passesString += StepToString(step);
+ 		}
+-		delete steps[i];
++		if (completedNs) {
++			glFinish();
++			completedNs[i] = time_now_raw() - start;
++		}
++		if (!retainSteps)
++			delete steps[i];
+ 	}
+ 
+ 	CHECK_GL_ERROR_IF_DEBUG();
+--- a/Common/GPU/OpenGL/GLRenderManager.h
++++ b/Common/GPU/OpenGL/GLRenderManager.h
+@@ -234,6 +234,9 @@
+ 
+ 	int frame = -1;
+ 	GLRRunType runType;
++#if defined(__LIBRETRO__) && defined(__linux__)
++	unsigned openATMLivePrimary = 0;
++#endif
+ 
+ 	// Avoid copying these by accident.
+ 	GLRRenderThreadTask(GLRRenderThreadTask &) = delete;
+@@ -903,4 +906,8 @@
+ private:
+ 	bool Run(GLRRenderThreadTask &task);
++#if defined(__LIBRETRO__) && defined(__linux__)
++	bool IsFrozenFrame(uint64_t frameId) const;
++	bool ReplayFrozenFrame(GLRRenderThreadTask &task, GLFrameData &frameData);
++#endif
+ 
+ 	// Bad for performance but sometimes necessary for synchronous CPU readbacks (screenshots and whatnot).
+--- a/Common/GPU/OpenGL/GLRenderManager.cpp
++++ b/Common/GPU/OpenGL/GLRenderManager.cpp
+@@ -9,6 +9,7 @@
+ #include "Common/MemoryUtil.h"
+ #include "Common/StringUtils.h"
+ #include "Common/Math/math_util.h"
++#include "OpenATMFrozenFrame.h"
+ 
+ #if 0 // def _DEBUG
+ #define VLOG(...) INFO_LOG(Log::G3D, __VA_ARGS__)
+@@ -45,6 +46,11 @@
+ }
+ 
+ void GLRenderManager::ThreadStart(Draw::DrawContext *draw) {
++#if defined(__LIBRETRO__) && defined(__linux__)
++	replayRenderThread_ = std::this_thread::get_id();
++	frozenFrameDone_ = false;
++	lastSynchronousFrame_ = 0;
++#endif
+ 	INFO_LOG(Log::G3D, "GLRenderManager::ThreadStart begin");
+ 
+ 	queueRunner_.CreateDeviceObjects();
+@@ -380,6 +386,9 @@
+ 	VLOG("PUSH: Finish, pushing task. curFrame = %d", curFrame);
+ 	GLRRenderThreadTask *task = new GLRRenderThreadTask(GLRRunType::SUBMIT);
+ 	task->frame = curFrame;
++#if defined(__LIBRETRO__) && defined(__linux__)
++	task->openATMLivePrimary = OpenATMLivePrimaryMode();
++#endif
+ 	{
+ 		std::unique_lock<std::mutex> lock(pushMutex_);
+ 		{
+@@ -395,6 +404,10 @@
+ }
+ 
+ void GLRenderManager::Present() {
++#if defined(__LIBRETRO__) && defined(__linux__)
++	GLFrameData &frameData = frameData_[curFrame_];
++	const bool pauseProducer = IsFrozenFrame(frameData.frameId) && std::this_thread::get_id() != replayRenderThread_;
++#endif
+ 	GLRRenderThreadTask *presentTask = new GLRRenderThreadTask(GLRRunType::PRESENT);
+ 	presentTask->frame = curFrame_;
+ 	{
+@@ -410,6 +423,12 @@
+ 	curFrame_ = newCurFrame;
+ 
+ 	insideFrame_ = false;
++#if defined(__LIBRETRO__) && defined(__linux__)
++	if (pauseProducer) {
++		std::unique_lock<std::mutex> lock(frameData.fenceMutex);
++		frameData.fenceCondVar.wait(lock, [&frameData] { return frameData.readyForFence; });
++	}
++#endif
+ }
+ 
+ // Render thread. Returns true if the caller should handle a swap.
+@@ -473,7 +492,22 @@
+ 		frameData.profile.cpuStartTime = time_now_d();
+ 	}
+ 
+-	queueRunner_.RunSteps(task.steps, frameData, false);
++#if defined(__LIBRETRO__) && defined(__linux__)
++	const uint64_t frame = frameData.frameId - FRAME_TIME_HISTORY_LENGTH;
++	const bool capture = OpenATMLiveCaptureDirectory() && OpenATMLiveCheckpoint(frame) &&
++		task.runType == GLRRunType::SUBMIT && !task.steps.empty() && targetWidth_ > 0 && targetHeight_ > 0 &&
++		task.steps.back()->stepType == GLRStepType::RENDER && !task.steps.back()->render.framebuffer;
++	if (task.runType == GLRRunType::SYNC)
++		lastSynchronousFrame_ = frameData.frameId;
++	if (task.openATMLivePrimary)
++		OpenATMLivePrimary(task, frame, capture);
++	if (task.runType != GLRRunType::SUBMIT || !IsFrozenFrame(frameData.frameId) || !ReplayFrozenFrame(task, frameData))
++#endif
++		queueRunner_.RunSteps(task.steps, frameData, false);
++#if defined(__LIBRETRO__) && defined(__linux__)
++	if (capture)
++		OpenATMLiveCapture(frame, targetWidth_, targetHeight_);
++#endif
+ 
+ 	if (frameData.profile.enabled) {
+ 		frameData.profile.cpuEndTime = time_now_d();
+--- a/GPU/Common/FramebufferManagerCommon.cpp
++++ b/GPU/Common/FramebufferManagerCommon.cpp
+@@ -38,6 +38,10 @@
+ #include "GPU/Common/PresentationCommon.h"
+ #include "GPU/Common/TextureCacheCommon.h"
+ #include "GPU/Common/ReinterpretFramebuffer.h"
++#if defined(__LIBRETRO__) && defined(__linux__)
++bool OpenATMSpartaLowCopies();
++void OpenATMCountSpartaCopy(unsigned kind);
++#endif
+ #include "GPU/GPUCommon.h"
+ #include "GPU/GPUState.h"
+ 
+@@ -959,6 +963,14 @@
+ 	// TODO: Only do the latest one.
+ 	for (const CopySource &source : sources) {
+ 		VirtualFramebuffer *src = source.vfb;
++#if defined(__LIBRETRO__) && defined(__linux__)
++		// Low omits the projected shadow masks that use this alternate color view.
++		if (source.channel == RASTER_COLOR && src->fb_address == 0x04161800 && dst->fb_address == 0x04161800 &&
++			src->fb_format == GE_FORMAT_8888 && dst->fb_format == GE_FORMAT_565 && OpenATMSpartaLowCopies()) {
++			OpenATMCountSpartaCopy(1);
++			continue;
++		}
++#endif
+ 
+ 		// Copy a rectangle from the original to the new buffer.
+ 		// Yes, we mean to look at src->width/height for the dest rectangle.
+@@ -1537,6 +1549,16 @@
+ 
+ 	// Currently rendering to this framebuffer. Need to make a copy.
+ 	if (!skipCopy && framebuffer == currentRenderVfb_) {
++#if defined(__LIBRETRO__) && defined(__linux__)
++		// Low does not consume the reduced bloom images written by these self-texturing draws.
++		if (stage == 0 && flags == (BINDFBCOLOR_MAY_COPY_WITH_UV | BINDFBCOLOR_APPLY_TEX_OFFSET) &&
++			framebuffer->fb_address == 0x04162000 && framebuffer->bufferWidth == 864 && framebuffer->bufferHeight == 272 &&
++			gstate.isModeThrough() && OpenATMSpartaLowCopies()) {
++			OpenATMCountSpartaCopy(2);
++			draw_->BindTexture(stage, nullptr);
++			return false;
++		}
++#endif
+ 		// Self-texturing, need a copy currently (some backends can potentially support it though).
+ 		WARN_LOG_ONCE(selfTextureCopy, Log::G3D, "Attempting to texture from current render target (src=%08x / target=%08x / flags=%d), making a copy", framebuffer->fb_address, currentRenderVfb_->fb_address, flags);
+ 		// TODO: Maybe merge with bvfbs_?  Not sure if those could be packing, and they're created at a different size.
+@@ -3244,6 +3266,15 @@
+ 		}
+ 
+ 		if (dstBuffer && !srcBuffer) {
++#if defined(__LIBRETRO__) && defined(__linux__)
++			auto *dst = dstRect.vfb;
++			const bool lowCopies = OpenATMSpartaLowCopies();
++			const bool shadowScratch = lowCopies && dst->fb_address == 0x04181800 && dst->fb_format == GE_FORMAT_565;
++			if (shadowScratch && dstRect.w_bytes / bpp <= dst->width && dstRect.h <= dst->height) {
++				OpenATMCountSpartaCopy(0);
++				return; // The GE transfer already wrote the guest bytes.
++			}
++#endif
+ 			WARN_LOG_ONCE(btu, Log::G3D, "Block transfer upload %08x -> %08x (%dx%d %d,%d bpp=%d)", srcBasePtr, dstBasePtr, width, height, dstX, dstY, bpp);
+ 			FlushBeforeCopy();
+ 			const u32 srcStart = srcBasePtr + (srcX + srcY * srcStride) * bpp;
+@@ -3267,6 +3298,13 @@
+ 				// Resizing may change the viewport/etc.
+ 				gstate_c.Dirty(DIRTY_VIEWPORTSCISSOR_STATE);
+ 			}
++#if defined(__LIBRETRO__) && defined(__linux__)
++			if (shadowScratch) {
++				OpenATMCountSpartaCopy(0);
++				RebindFramebuffer("After resizing Sparta Low shadow scratch");
++				return;
++			}
++#endif
+ 			const int safeH = ClampCopyRows(srcStart, srcStride * bpp, dstRect.h, "BlockTransferUpload");
+ 			if (safeH > 0)
+ 				DrawPixels(dstRect.vfb, static_cast<int>(dstX * dstXFactor), dstY, srcBase, dstRect.vfb->fb_format, static_cast<int>(srcStride * dstXFactor), static_cast<int>(dstRect.w_bytes / bpp * dstXFactor), safeH, RASTER_COLOR, "BlockTransferCopy_DrawPixels");
+--- a/GPU/Common/ShaderId.h
++++ b/GPU/Common/ShaderId.h
+@@ -92,7 +92,7 @@
+ 	// Free bit: 12
+ 	FS_BIT_ALPHA_TEST_FUNC = 13,  // 3 bits, see FShaderID::AlphaTestFunc()
+ 	FS_BIT_ALPHA_AGAINST_ZERO = 16,
+-	// Free bit: 17
++	FS_BIT_SGX_ALPHA_THRESHOLD = 17,
+ 	FS_BIT_COLOR_TEST_FUNC = 18,  // 2 bits, see FShaderID::ColorTestFunc()
+ 	FS_BIT_COLOR_AGAINST_ZERO = 20,
+ 	FS_BIT_SHADER_TEX_CLAMP = 21,
+--- a/GPU/Common/ShaderId.cpp
++++ b/GPU/Common/ShaderId.cpp
+@@ -15,6 +15,10 @@
+ #include "GPU/Common/ShaderUniforms.h"
+ #include "GPU/Common/VertexDecoderCommon.h"
+ #include "GPU/Common/DrawEngineCommon.h"  // Just for ClipInfoFlags
++
++#if defined(__LIBRETRO__) && defined(__linux__)
++bool OpenATMSpartaAlphaThreshold();
++#endif
+ 
+ std::string ShaderID::ToDebugString() const {
+ 	return StringFromFormat("%08x:%08x", d >> 32, d & 0xFFFFFFFF);
+@@ -385,6 +389,9 @@
+ 			// 5 bits total.
+ 			id.SetAlphaTestFunc(gstate.getAlphaTestFunction());
+ 			id.SetBit(FS_BIT_ALPHA_AGAINST_ZERO, IsAlphaTestAgainstZero());
++#if defined(__LIBRETRO__) && defined(__linux__)
++			id.SetBit(FS_BIT_SGX_ALPHA_THRESHOLD, !IsAlphaTestAgainstZero() && OpenATMSpartaAlphaThreshold());
++#endif
+ 			id.SetBit(FS_BIT_TEST_DISCARD_TO_ZERO, !NeedsTestDiscard());
+ 		}
+ 		if (enableColorTest) {
+--- a/GPU/GLES/FragmentTestCacheGLES.cpp
++++ b/GPU/GLES/FragmentTestCacheGLES.cpp
+@@ -23,6 +23,10 @@
+ 
+ // These are small, let's give them plenty of frames.
+ static constexpr int FRAGTEST_TEXTURE_OLD_AGE = 307;
++#if defined(__LIBRETRO__) && defined(__linux__)
++bool OpenATMSpartaAlphaThreshold();
++#endif
++
+ static constexpr int FRAGTEST_DECIMATION_INTERVAL = 113;
+ 
+ FragmentTestCacheGLES::FragmentTestCacheGLES(Draw::DrawContext *draw) {
+@@ -39,6 +43,9 @@
+ 
+ void FragmentTestCacheGLES::BindTestTexture(int slot) {
+ 	bool alphaNeedsTexture = gstate.isAlphaTestEnabled() && !IsAlphaTestAgainstZero() && !IsAlphaTestTriviallyTrue();
++#if defined(__LIBRETRO__) && defined(__linux__)
++	alphaNeedsTexture = alphaNeedsTexture && !OpenATMSpartaAlphaThreshold();
++#endif
+ 	bool colorNeedsTexture = gstate.isColorTestEnabled() && !IsColorTestAgainstZero() && !IsColorTestTriviallyTrue();
+ 	if (!alphaNeedsTexture && !colorNeedsTexture) {
+ 		// Common case: testing against zero.  Just skip it, faster not to bind anything.
+--- a/GPU/Common/FragmentShaderGenerator.cpp
++++ b/GPU/Common/FragmentShaderGenerator.cpp
+@@ -111,6 +111,7 @@
+ 	bool enableAlphaTest = id.AlphaTest();
+ 
+ 	bool alphaTestAgainstZero = id.Bit(FS_BIT_ALPHA_AGAINST_ZERO);
++	bool alphaThreshold = id.Bit(FS_BIT_SGX_ALPHA_THRESHOLD);
+ 	bool testForceToZero = id.Bit(FS_BIT_TEST_DISCARD_TO_ZERO);
+ 	bool enableColorTest = id.ColorTest();
+ 	bool colorTestAgainstZero = id.Bit(FS_BIT_COLOR_AGAINST_ZERO);
+@@ -381,7 +382,10 @@
+ 
+ 		// TODO: Can get rid of some of this in the != 0 cases.
+ 		if (enableAlphaTest || enableColorTest) {
+-			if (enableFragmentTestCache) {
++			if (alphaThreshold) {
++				*uniformMask |= DIRTY_ALPHACOLORREF;
++				WRITE(p, "uniform mediump vec4 u_alphacolorref;\n");
++			} else if (enableFragmentTestCache) {
+ 				WRITE(p, "uniform sampler2D testtex;\n");
+ 			} else {
+ 				*uniformMask |= DIRTY_ALPHACOLORREF;
+@@ -1017,7 +1021,7 @@
+ 		// Texture access is at half texels [0.5/256, 255.5/256], but colors are normalized [0, 255].
+ 		// So we have to scale to account for the difference.
+ 		char alphaTestXCoord[64] = "0";
+-		if (enableFragmentTestCache) {
++		if (enableFragmentTestCache && !alphaThreshold) {
+ 			if (enableColorTest && !colorTestAgainstZero) {
+ 				WRITE(p, "  vec4 vScale256 = v * %f + %f;\n", 255.0 / 256.0, 0.5 / 256.0);
+ 				truncate_cpy(alphaTestXCoord, "vScale256.a");
+@@ -1043,6 +1047,17 @@
+ 					// Maybe we could discard the drawcall, but it's pretty rare.  Let's just statically discard here.
+ 					WRITE(p, "  %s\n", discardStatement);
+ 				}
++			} else if (alphaThreshold) {
++				// PowerVR uploads a normalized reference. Match the nearest lookup bin in that range.
++				const char *failure[] = {
++					"true", "false",
++					"openatmAlphaIndex < u_alphacolorref.a || openatmAlphaIndex >= openatmUpperAlpha",
++					"openatmAlphaIndex >= u_alphacolorref.a && openatmAlphaIndex < openatmUpperAlpha",
++					"openatmAlphaIndex >= u_alphacolorref.a", "openatmAlphaIndex >= openatmUpperAlpha",
++					"openatmAlphaIndex < openatmUpperAlpha", "openatmAlphaIndex < u_alphacolorref.a",
++				};
++				WRITE(p, "  mediump float openatmAlphaIndex = clamp(v.a, 0.0, 1.0) + (0.5 / 255.0);\n  mediump float openatmUpperAlpha = u_alphacolorref.a + (1.0 / 255.0);\n");
++				WRITE(p, "  if (%s) %s\n", failure[alphaTestFunc], discardStatement);
+ 			} else if (enableFragmentTestCache) {
+ 				WRITE(p, "  float aResult = %s(testtex, vec2(%s, 0)).a;\n", compat.texture, alphaTestXCoord);
+ 				WRITE(p, "  if (aResult < 0.5) %s\n", discardStatement);
+--- a/GPU/Common/VertexDecoderArm.cpp
++++ b/GPU/Common/VertexDecoderArm.cpp
+@@ -34,7 +34,9 @@
+ 
+ extern void DisassembleArm(const u8 *data, int size);
+ 
+-alignas(16) static float bones[16 * 8];  // First two are kept in registers
++#if !(defined(__LIBRETRO__) && defined(__linux__))
++alignas(16) static float bones[16 * 8];  // First two are kept in registers.
++#endif
+ alignas(16) static float boneMask[4] = {1.0f, 1.0f, 1.0f, 0.0f};
+ 
+ // NEON register allocation:
+@@ -186,6 +188,9 @@
+ 
+ 	PUSH(8, R4, R5, R6, R7, R8, R10, R11, R_LR);
+ 	VPUSH(D8, 8);
++#if defined(__LIBRETRO__) && defined(__linux__)
++	LDR(R11, R_SP, 8 * 4 + 8 * 8);  // Fifth argument, below the saved ARM and VFP registers.
++#endif
+ 
+ 	// Keep the scale/offset in a few fp registers if we need it.
+ 	if (prescaleStep) {
+@@ -204,7 +209,11 @@
+ 	if (dec.skinInDecode) {
+ 		// Copying from R3 to R4
+ 		MOVP2R(R3, gstate.boneMatrix);
++#if defined(__LIBRETRO__) && defined(__linux__)
++		ADD(R4, R11, offsetof(ArmVertexDecodeState, bones));
++#else
+ 		MOVP2R(R4, bones);
++#endif
+ 		MOVP2R(R5, boneMask);
+ 		VLD1(F_32, Q3, R5, 2, ALIGN_128);
+ 		for (int i = 0; i < dec.nweights; i++) {
+@@ -268,10 +277,14 @@
+ 	B_CC(CC_NEQ, loopStart);
+ 
+ 	if (dec.col) {
+-		MOVP2R(tempReg1, &gstate_c.vertexFullAlpha);
+ 		CMP(fullAlphaReg, 0);
+ 		SetCC(CC_EQ);
++#if defined(__LIBRETRO__) && defined(__linux__)
++		STRB(fullAlphaReg, R11, offsetof(ArmVertexDecodeState, fullAlpha));
++#else
++		MOVP2R(tempReg1, &gstate_c.vertexFullAlpha);
+ 		STRB(fullAlphaReg, tempReg1, 0);
++#endif
+ 		SetCC(CC_AL);
+ 	}
+ 
+@@ -301,7 +314,11 @@
+ 	// We construct a matrix in Q4-Q7
+ 	// We can use Q1 as temp.
+ 	if (dec_->nweights >= 2) {
++#if defined(__LIBRETRO__) && defined(__linux__)
++		ADD(scratchReg, R11, offsetof(ArmVertexDecodeState, bones) + 16 * 2 * sizeof(float));
++#else
+ 		MOVP2R(scratchReg, bones + 16 * 2);
++#endif
+ 	}
+ 	for (int i = 0; i < dec_->nweights; i++) {
+ 		switch (i) {
+--- a/GPU/Common/DrawEngineCommon.h
++++ b/GPU/Common/DrawEngineCommon.h
+@@ -179,7 +179,18 @@
+ protected:
+ 	bool CheckClipFlags(bool useHwTransform) const;
+ 
++	struct MeshIndices {
++		GEPrimitiveType prim;
++		int vertexCount;
++		int maxIndex;
++		bool useElements;
++	};
+ 	void DecodeVerts(const VertexDecoder *dec, u8 *dest);
++	MeshIndices DecodeVertsAndInds(const VertexDecoder *dec, u8 *dest);
++	void DecodeVertsSerial(const VertexDecoder *dec, u8 *dest);
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++	bool DecodeVertsInParallel(const VertexDecoder *dec, u8 *dest, MeshIndices *indices);
++#endif
+ 	int DecodeInds();
+ 
+ 	// How many vertices software transform turns a prim into, for the prims it expands to quads.
+--- a/GPU/Common/DrawEngineCommon.cpp
++++ b/GPU/Common/DrawEngineCommon.cpp
+@@ -1,3 +1,7 @@
++#include "Common/Profiler/OpenATMVersionProfile.h"
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++#include "Common/Thread/ParallelLoop.h"
++#endif
+ // Copyright (c) 2013- PPSSPP Project.
+ 
+ // This program is free software: you can redistribute it and/or modify
+@@ -1562,7 +1566,120 @@
+ 	return true;
+ }
+ 
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++bool DrawEngineCommon::DecodeVertsInParallel(const VertexDecoder *dec, u8 *dest, MeshIndices *indices) {
++	static const char *mode = std::getenv("OPENATM_PSP_PARALLEL_MESH");
++	static const bool overlapEnabled = mode && std::strcmp(mode, "overlap") == 0;
++	if (!mode || numVertsToDecode_ < 256 || numVertsToDecode_ > VERTEX_BUFFER_MAX ||
++		decodeVertsCounter_ || numDecodedVerts_ || !dec->CanSplitArmDecode() ||
++		!g_threadManager.IsInitialized() || g_threadManager.GetNumLooperThreads() < 2)
++		return false;
++
++	// Plan vertex ranges in original draw order. Index generation uses these same offsets.
++	int total = 0;
++	for (int i = 0; i < numDrawVerts_; ++i) {
++		const auto &range = drawVerts_[i];
++		if (range.predecoded)
++			return false;
++		drawVertexOffsets_[i] = total - range.indexLowerBound;
++		total += range.indexUpperBound - range.indexLowerBound + 1;
++	}
++	if (total != numVertsToDecode_)
++		return false;
++
++	const int stride = dec->GetDecVtxFmt().stride;
++	const int split = total / 2;
++	// A decoder may store an extra vertex plus 16 bytes. Leave that space before the other writer.
++	const int guard = 1 + (16 + stride - 1) / stride;
++	alignas(16) u8 boundary[1024];
++	if (split <= guard || (2 * guard * stride > (int)sizeof(boundary)))
++		return false;
++
++	const auto decode = [&](int first, int end, u8 *out, ArmVertexDecodeState &state) {
++		for (int i = 0; i < numDrawVerts_; ++i) {
++			const auto &range = drawVerts_[i];
++			const int start = drawVertexOffsets_[i] + range.indexLowerBound;
++			const int lo = std::max(start, first);
++			const int hi = std::min(start + range.indexUpperBound - range.indexLowerBound + 1, end);
++			if (lo >= hi)
++				continue;
++			const auto *src = (const u8 *)range.verts + (range.indexLowerBound + lo - start) * dec->VertexSize();
++			dec->DecodeArmRange(out + (lo - first) * stride, src, &range.uvScale, hi - lo, state);
++		}
++	};
++
++	const bool timed = OpenATMVersionProfile::current != nullptr;
++	bool finished = false, workerFullAlpha = true;
++	uint64_t workerCpu = 0;
++	WaitableCounter counter(1);
++	const auto work = [&](int, int) {
++		const uint64_t start = timed ? OpenATMVersionProfile::CpuTime() : 0;
++		ArmVertexDecodeState workerState;
++		decode(split, total, dest + split * stride, workerState);
++		workerFullAlpha = workerState.fullAlpha;
++		workerCpu = timed ? OpenATMVersionProfile::CpuTime() - start : 0;
++		finished = true;
++	};
++	g_threadManager.EnqueueTask(new SimpleParallelTask(&counter, work, 0, 1, TaskPriority::HIGH));
++
++	ArmVertexDecodeState state;
++	const int boundaryStart = split - guard;
++	decode(0, boundaryStart, dest, state);
++	// The last vertices before the split get their own overstore space, then are copied exactly.
++	decode(boundaryStart, split, boundary, state);
++	numDecodedVerts_ = total;
++	decodeVertsCounter_ = numDrawVerts_;
++
++	const auto prepareIndices = [&] {
++		OpenATMVersionProfile::Scope scope(OpenATMVersionProfile::Draw);
++		DecodeIndsAndGetData(&indices->prim, &indices->vertexCount, &indices->maxIndex, &indices->useElements, false);
++	};
++	const bool overlap = overlapEnabled && indices;
++	uint64_t indexCpu = 0;
++	if (overlap) {
++		// Bounds and offsets are ready. Index generation only reads those and the guest indices.
++		const uint64_t start = timed ? OpenATMVersionProfile::CpuTime() : 0;
++		prepareIndices();
++		indexCpu = timed ? OpenATMVersionProfile::CpuTime() - start : 0;
++	}
++	const uint64_t startWait = timed ? time_now_raw() : 0;
++	counter.Wait();
++	const uint64_t wait = timed ? time_now_raw() - startWait : 0;
++	if (!finished)
++		work(0, 1);
++	memcpy(dest + boundaryStart * stride, boundary, guard * stride);
++	gstate_c.vertexFullAlpha &= state.fullAlpha && workerFullAlpha;
++	if (indices && !overlap)
++		prepareIndices();
++	OpenATMVersionProfile::MeshWork(total - split, workerCpu, wait, overlap, overlap && indices->useElements, indexCpu);
++	return true;
++}
++#endif
++
+ void DrawEngineCommon::DecodeVerts(const VertexDecoder *dec, u8 *dest) {
++	OpenATMVersionProfile::Scope versionScope(OpenATMVersionProfile::Vertices);
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++	if (DecodeVertsInParallel(dec, dest, nullptr))
++		return;
++#endif
++	DecodeVertsSerial(dec, dest);
++}
++
++DrawEngineCommon::MeshIndices DrawEngineCommon::DecodeVertsAndInds(const VertexDecoder *dec, u8 *dest) {
++	MeshIndices indices{};
++	{
++		OpenATMVersionProfile::Scope versionScope(OpenATMVersionProfile::Vertices);
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++		if (DecodeVertsInParallel(dec, dest, &indices))
++			return indices;
++#endif
++		DecodeVertsSerial(dec, dest);
++	}
++	DecodeIndsAndGetData(&indices.prim, &indices.vertexCount, &indices.maxIndex, &indices.useElements, false);
++	return indices;
++}
++
++void DrawEngineCommon::DecodeVertsSerial(const VertexDecoder *dec, u8 *dest) {
+ 	const int numDrawVerts = numDrawVerts_;
+ 	if (!numDrawVerts) {
+ 		return;
+@@ -1847,6 +1964,7 @@
+ }
+ 
+ void DrawEngineCommon::DepthRasterPredecoded(GEPrimitiveType prim, const void *inVerts, int numDecoded, const VertexDecoder *dec, int vertexCount, const DecVtxFormat *fmt) {
++	OpenATMVersionProfile::Scope detailScope(OpenATMVersionProfile::DepthRaster, OpenATMVersionProfile::Draw);
+ 	if (!gstate.isModeClear() && (!gstate.isDepthTestEnabled() || !gstate.isDepthWriteEnabled())) {
+ 		return;
+ 	}
+--- a/GPU/Common/VertexDecoderCommon.h
++++ b/GPU/Common/VertexDecoderCommon.h
+@@ -149,7 +149,17 @@
+ 	JitStepFunction jitFunc;
+ };
+ 
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++inline thread_local bool *armVertexAlphaResult = nullptr;
++
++struct alignas(16) ArmVertexDecodeState {
++	float bones[16 * 8];  // The decoder keeps the first two matrices in registers.
++	bool fullAlpha = true;
++};
++typedef void (*JittedVertexDecoder)(const u8 *src, u8 *dst, int count, const UVScale *uvScaleOffset, ArmVertexDecodeState *state);
++#else
+ typedef void (*JittedVertexDecoder)(const u8 *src, u8 *dst, int count, const UVScale *uvScaleOffset);
++#endif
+ 
+ struct VertexDecoderOptions {
+ 	bool expand8BitNormalsToFloat;
+@@ -200,6 +210,11 @@
+ 	// In VulkanPushBuffer / GLPushBuffer, use the slack parameter. Why not 256, that should cover every case.
+ 	void DecodeVerts(u8 *decoded, const u8 *startPtr, const UVScale *uvScaleOffset, int count) const;
+ 
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++	bool CanSplitArmDecode() const;
++	void DecodeArmRange(u8 *decoded, const u8 *src, const UVScale *uv, int count, ArmVertexDecodeState &state) const;
++#endif
++
+ 	int VertexSize() const { return size; }  // PSP format size
+ 
+ 	std::string GetString(DebugShaderStringType stringType) const;
+@@ -294,6 +309,9 @@
+ 	// Mutable decoder state
+ 	mutable const UVScale *prescaleUV_ = nullptr;
+ 	JittedVertexDecoder jitted_ = 0;
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++	void (*handwritten_)(const u8 *, u8 *, int, const UVScale *) = nullptr;
++#endif
+ 	int32_t jittedSize_ = 0;
+ 
+ 	// "Immutable" state, set at startup
+--- a/GPU/Common/VertexDecoderCommon.cpp
++++ b/GPU/Common/VertexDecoderCommon.cpp
+@@ -1380,6 +1380,11 @@
+ 
+ 	// Only use the handwritten decoders if we have SSE or NEON. Don't want to use these on RISC-V, probably?
+ #if PPSSPP_ARCH(ARM_NEON) || PPSSPP_ARCH(SSE2)
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++	auto &fastDecoder = handwritten_;
++#else
++	auto &fastDecoder = jitted_;
++#endif
+ 	// See GetVertTypeID. The UV generation modes that don't prescale UV convert it the same way with a
+ 	// scale of 1 and no offset, which the NoPrescale versions pass.
+ 	const uint32_t vtype = fmt_ & 0x00FFFFFF;
+@@ -1387,25 +1392,25 @@
+ 	const bool prescale = uvGenMode == GE_TEXMAP_TEXTURE_COORDS || uvGenMode == GE_TEXMAP_UNKNOWN;
+ 	if (vtype == (GE_VTYPE_TC_8BIT | GE_VTYPE_COL_5551 | GE_VTYPE_POS_16BIT)) {
+ 		// Can skip looking up in the JIT.
+-		jitted_ = prescale ? &VtxDec_Tu8_C5551_Ps16 : &VtxDec_Tu8_C5551_Ps16_NoPrescale;
++		fastDecoder = prescale ? &VtxDec_Tu8_C5551_Ps16 : &VtxDec_Tu8_C5551_Ps16_NoPrescale;
+ 		return;
+ 	} else if (!options.expand8BitNormalsToFloat && vtype == (GE_VTYPE_TC_16BIT | GE_VTYPE_NRM_8BIT | GE_VTYPE_COL_8888 | GE_VTYPE_POS_FLOAT)) {
+-		jitted_ = prescale ? &VtxDec_Tu16_C8888_Pfloat : &VtxDec_Tu16_C8888_Pfloat_NoPrescale;
++		fastDecoder = prescale ? &VtxDec_Tu16_C8888_Pfloat : &VtxDec_Tu16_C8888_Pfloat_NoPrescale;
+ 		return;
+ 	}
+ 	// These are slower than the JIT's, but much faster than the steps.
+ 	if (!jitCache) {
+ 		if (vtype == (GE_VTYPE_TC_8BIT | GE_VTYPE_COL_565 | GE_VTYPE_NRM_16BIT | GE_VTYPE_POS_FLOAT)) {
+-			jitted_ = prescale ? &VtxDec_Tu8_C565_Ns16_Pfloat : &VtxDec_Tu8_C565_Ns16_Pfloat_NoPrescale;
++			fastDecoder = prescale ? &VtxDec_Tu8_C565_Ns16_Pfloat : &VtxDec_Tu8_C565_Ns16_Pfloat_NoPrescale;
+ 			return;
+ 		} else if (!options.expand8BitNormalsToFloat && vtype == (GE_VTYPE_TC_FLOAT | GE_VTYPE_COL_8888 | GE_VTYPE_NRM_8BIT | GE_VTYPE_POS_16BIT)) {
+-			jitted_ = prescale ? &VtxDec_Tfloat_C8888_Ns8_Ps16 : &VtxDec_Tfloat_C8888_Ns8_Ps16_NoPrescale;
++			fastDecoder = prescale ? &VtxDec_Tfloat_C8888_Ns8_Ps16 : &VtxDec_Tfloat_C8888_Ns8_Ps16_NoPrescale;
+ 			return;
+ 		} else if (vtype == (GE_VTYPE_TC_16BIT | GE_VTYPE_COL_4444 | GE_VTYPE_POS_16BIT)) {
+-			jitted_ = prescale ? &VtxDec_Tu16_C4444_Ps16 : &VtxDec_Tu16_C4444_Ps16_NoPrescale;
++			fastDecoder = prescale ? &VtxDec_Tu16_C4444_Ps16 : &VtxDec_Tu16_C4444_Ps16_NoPrescale;
+ 			return;
+ 		} else if (skinInDecode && vtype == (GE_VTYPE_WEIGHT_FLOAT | GE_VTYPE_TC_8BIT | GE_VTYPE_COL_4444 | GE_VTYPE_NRM_8BIT | GE_VTYPE_POS_FLOAT)) {
+-			jitted_ = prescale ? &VtxDec_W1float_Tu8_C4444_Ns8_Pfloat : &VtxDec_W1float_Tu8_C4444_Ns8_Pfloat_NoPrescale;
++			fastDecoder = prescale ? &VtxDec_W1float_Tu8_C4444_Ns8_Pfloat : &VtxDec_W1float_Tu8_C4444_Ns8_Pfloat_NoPrescale;
+ 			return;
+ 		}
+ 	}
+@@ -1427,6 +1432,28 @@
+ 	}
+ }
+ 
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++bool VertexDecoder::CanSplitArmDecode() const {
++	// Through-mode UV decoding still updates GE bounds.
++	return (jitted_ || handwritten_) && !validateJit && !(fmt_ & GE_VTYPE_THROUGH_MASK);
++}
++
++void VertexDecoder::DecodeArmRange(u8 *decoded, const u8 *src, const UVScale *uv, int count, ArmVertexDecodeState &state) const {
++	if (((uintptr_t)src & (biggest - 1)) != 0) {
++		memset(decoded, 0, count * decFmt.stride);
++		return;
++	}
++	if (handwritten_) {
++		bool *previous = armVertexAlphaResult;
++		armVertexAlphaResult = &state.fullAlpha;
++		handwritten_(src, decoded, count, uv);
++		armVertexAlphaResult = previous;
++	} else {
++		jitted_(src, decoded, count, uv, &state);
++	}
++}
++#endif
++
+ void VertexDecoder::DecodeVerts(u8 *decodedptr, const u8 *startPtr, const UVScale *uvScaleOffset, int count) const {
+ 	// Decode the vertices within the found bounds, once each
+ 	// decoded_ and ptr_ are used in the steps, so can't be turned into locals for speed.
+@@ -1443,9 +1470,21 @@
+ 		return;
+ 	}
+ 
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++	if (handwritten_ && !validateJit) {
++		handwritten_(startPtr, decodedptr, count, uvScaleOffset);
++		return;
++	}
++#endif
+ 	if (jitted_ && !validateJit) {
+ 		// We've compiled the steps into optimized machine code, so just jump!
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++		ArmVertexDecodeState state;
++		jitted_(startPtr, decodedptr, count, uvScaleOffset, &state);
++		gstate_c.vertexFullAlpha &= state.fullAlpha;
++#else
+ 		jitted_(startPtr, decodedptr, count, uvScaleOffset);
++#endif
+ 	} else {
+ 		const u8 *ptr = startPtr;
+ 		u8 *decoded = decodedptr;
+@@ -1525,7 +1564,12 @@
+ 
+ void VertexDecoder::CompareToJit(const u8 *startPtr, u8 *decodedptr, int count, const UVScale *uvScaleOffset) const {
+ 	std::vector<uint8_t> jittedBuffer(decFmt.stride * count);
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++	ArmVertexDecodeState state;
++	jitted_(startPtr, &jittedBuffer[0], count, uvScaleOffset, &state);
++#else
+ 	jitted_(startPtr, &jittedBuffer[0], count, uvScaleOffset);
++#endif
+ 
+ 	VertexReader controlReader(decodedptr, GetDecVtxFmt(), fmt_);
+ 	VertexReader jittedReader(&jittedBuffer[0], GetDecVtxFmt(), fmt_);
+--- a/GPU/Common/VertexDecoderHandwritten.cpp
++++ b/GPU/Common/VertexDecoderHandwritten.cpp
+@@ -6,6 +6,16 @@
+ 
+ #include "Common/Math/CrossSIMD.h"
+ #include "Common/Math/SIMDHeaders.h"
++
++static void MarkNonOpaqueVertex() {
++#if defined(__LIBRETRO__) && defined(__linux__) && PPSSPP_ARCH(ARM)
++	if (armVertexAlphaResult) {
++		*armVertexAlphaResult = false;
++		return;
++	}
++#endif
++	gstate_c.vertexFullAlpha = false;
++}
+ 
+ // Candidates for hand-writing
+ // (found using our custom Very Sleepy).
+@@ -139,7 +149,7 @@
+ #endif
+ 	// Only cleared, like the steps do: the draws before in the batch count too.
+ 	if ((alpha >> 24) != 0xFF)
+-		gstate_c.vertexFullAlpha = false;
++		MarkNonOpaqueVertex();
+ }
+ 
+ void VtxDec_Tu8_C5551_Ps16(const u8 *srcp, u8 *dstp, int numVerts, const UVScale *uvScaleOffset) {
+@@ -322,7 +332,7 @@
+ 	}
+ 
+ 	if (!((alpha >> 15) & 1))
+-		gstate_c.vertexFullAlpha = false;
++		MarkNonOpaqueVertex();
+ }
+ 
+ // Converting UV without a prescale is the same as with a scale of 1 and no offset: the division by a power
+@@ -414,7 +424,7 @@
+ 		(Vec4F32::LoadConvertS16(src[i].pos) * posScale).Store(dst[i].pos);
+ 	}
+ 	if ((alpha >> 24) != 0xFF)
+-		gstate_c.vertexFullAlpha = false;
++		MarkNonOpaqueVertex();
+ }
+ 
+ // Wipeout Pure.
+@@ -461,7 +471,7 @@
+ 		}
+ 	}
+ 	if ((alpha >> 12) != 0xF)
+-		gstate_c.vertexFullAlpha = false;
++		MarkNonOpaqueVertex();
+ }
+ 
+ // Killzone: Liberation, Gods Eater Burst.
+@@ -549,7 +559,7 @@
+ #endif
+ 	}
+ 	if ((alpha >> 12) != 0xF)
+-		gstate_c.vertexFullAlpha = false;
++		MarkNonOpaqueVertex();
+ }
+ 
+ // God of War, skinned with one weight.

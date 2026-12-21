@@ -1,0 +1,53 @@
+--- a/plugins/gpulib/gpu.c
++++ b/plugins/gpulib/gpu.c
+@@ -973,4 +973,10 @@
+   int cpu_cycles_last = 0;
+
++#ifdef PCSX_LEGACY_GLES
++  uint32_t polygons[256];
++  int used = 0;
++  int batching = pcsx_gp0_batch && !gpu_async_enabled(&gpu) &&
++    !(gpu.frameskip.active && gpu.frameskip.allow);
++#endif
+   preload(rambase + (start_addr & 0x1fffff) / 4);
+
+@@ -993,4 +999,29 @@
+     log_io(&gpu, ".chain %08lx #%d+%d %u+%u\n",
+       (long)(list - rambase) * 4, len, gpu.cmd_len, cpu_cycles_sum, cpu_cycles_last);
++#ifdef PCSX_LEGACY_GLES
++    // The GLES polygon handler leaves DMA timing unchanged. Keep the original
++    // chain traversal, including the progress cutoff and loop detection.
++    if (batching && len) {
++      int n = 0;
++      if (!gpu.cmd_len && !gpu.dma.h) {
++        while (n < len) {
++          unsigned op = LE32TOH(list[1 + n]) >> 24;
++          if ((op & 0xe0) != 0x20) break;
++          n += 1 + cmd_lengths[op];
++        }
++      }
++      if (used && (n != len || used + len > 256)) {
++        do_cmd_buffer(&gpu, polygons, used, &cpu_cycles_sum, &cpu_cycles_last);
++        ++pcsx_gp0_groups;
++        used = 0;
++      }
++      if (n == len) {
++        memcpy(polygons + used, list + 1, len * sizeof(*polygons));
++        used += len;
++        ++pcsx_gp0_packets;
++        len = 0;
++      }
++    }
++#endif
+     if (unlikely(gpu.cmd_len > 0)) {
+       if (gpu.cmd_len + len > ARRAY_SIZE(gpu.cmd_buffer)) {
+@@ -1030,3 +1061,9 @@
+   }
+
++#ifdef PCSX_LEGACY_GLES
++  if (used) {
++    do_cmd_buffer(&gpu, polygons, used, &cpu_cycles_sum, &cpu_cycles_last);
++    ++pcsx_gp0_groups;
++  }
++#endif
+   sync_ecmds_status_bits(&gpu);

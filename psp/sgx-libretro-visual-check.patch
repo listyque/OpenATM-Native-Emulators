@@ -1,0 +1,39 @@
+diff --git a/Core/System.cpp b/Core/System.cpp
+--- a/Core/System.cpp
++++ b/Core/System.cpp
+@@ -741,6 +741,17 @@ void PSP_Shutdown(bool success) {
+ 	// Reduce the risk for weird races with the Windows GE debugger.
+ 	gpuDebug = nullptr;
+ 
++#ifdef __LIBRETRO__
++	// The frontend can close while the asynchronous loader still owns PSP memory.
++	if (success && g_loadingThread.joinable()) {
++		g_loadingThread.join();
++		Core_NotifyLifecycle(CoreLifecycle::START_COMPLETE);
++		if (g_bootState == BootState::Failed) {
++			g_bootState = BootState::Off;
++			return;
++		}
++	}
++#endif
+ 	// Do nothing if we never inited.
+ 	if (g_bootState == BootState::Off) {
+ 		ERROR_LOG(Log::Loader, "Unexpected PSP_Shutdown");
+diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -1838,6 +1838,14 @@ void retro_run(void)
+          ctx->SwapBuffers();
+          sample.presentCpu = threadCpuNs() - presentCpu;
+          sample.presentWall = time_now_raw() - presentBegin;
++         static const unsigned captureSample = []() {
++            const char *value = std::getenv("OPENATM_PSP_TEST_CAPTURE_SAMPLE");
++            return value ? (unsigned)std::strtoul(value, nullptr, 10) : 0;
++         }();
++         if (captureSample && captureSample == frameSampleCount) {
++            log_cb(RETRO_LOG_INFO, "PSP_CAPTURE_READY sample=%u\n", captureSample);
++            sleep_ms(1500, "project-x-lcd-capture");
++         }
+          upload_output_audio_buffer();
+          return;
+       }

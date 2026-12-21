@@ -1,0 +1,93 @@
+--- a/GPU/GLES/DrawEngineGLES.cpp
++++ b/GPU/GLES/DrawEngineGLES.cpp
+@@ -221,6 +221,37 @@
+ 	}
+ }
+ 
++// Limit the diagnostic to draw submission. The guest GE registers must survive the draw.
++struct ScopedOpaqueTexture {
++	explicit ScopedOpaqueTexture(bool enabled) : enabled(enabled) {
++		if (!enabled)
++			return;
++		blend = gstate.alphaBlendEnable;
++		alphaTest = gstate.alphaTestEnable;
++		colorTest = gstate.colorTestEnable;
++		textureFunction = gstate.texfunc;
++		gstate.alphaBlendEnable &= ~1u;
++		gstate.alphaTestEnable &= ~1u;
++		gstate.colorTestEnable &= ~1u;
++		gstate.texfunc &= ~0x100u;
++	}
++
++	~ScopedOpaqueTexture() {
++		if (!enabled)
++			return;
++		gstate.alphaBlendEnable = blend;
++		gstate.alphaTestEnable = alphaTest;
++		gstate.colorTestEnable = colorTest;
++		gstate.texfunc = textureFunction;
++	}
++
++	const bool enabled;
++	u32 blend{};
++	u32 alphaTest{};
++	u32 colorTest{};
++	u32 textureFunction{};
++};
++
+ void DrawEngineGLES::Flush() {
+ 	if (!numDrawVerts_) {
+ 		return;
+@@ -252,6 +283,22 @@
+ 		// This catches the case of clearing a texture. (#10957)
+ 		gstate_c.Dirty(DIRTY_TEXTURE_IMAGE);
+ 	}
++
++	static const bool opaqueTextures = std::getenv("OPENATM_PSP_OPAQUE_TEXTURES") != nullptr;
++	const bool opaque = opaqueTextures && gl_extensions.IsGLES && !gl_extensions.GLES3 &&
++		gl_extensions.gpuVendor == GPU_VENDOR_IMGTEC && gstate.isTextureMapEnabled() && !gstate.isModeClear();
++	if (opaque != opaqueTextureState_) {
++		opaqueTextureState_ = opaque;
++		gstate_c.Dirty(DIRTY_BLEND_STATE | DIRTY_FRAGMENTSHADER_STATE);
++		if (opaque) {
++			static bool logged = false;
++			if (!logged) {
++				INFO_LOG(Log::G3D, "PSP_OPAQUE_GE textured draws omit texture alpha, blending and fragment tests");
++				logged = true;
++			}
++		}
++	}
++	ScopedOpaqueTexture opaqueRegisters(opaque);
+ 
+ 	GEPrimitiveType prim = prevPrim_;
+ 
+--- a/GPU/GLES/DrawEngineGLES.h
++++ b/GPU/GLES/DrawEngineGLES.h
+@@ -129,6 +129,7 @@
+ 	// Need to preserve writemask, easiest way.
+ 	GenericStencilFuncState stencilState_{};
+ 
++	bool opaqueTextureState_ = false;
+ 	int bufferDecimationCounter_ = 0;
+ 	int lastRenderStepId_ = -1;
+ 
+--- a/GPU/GLES/StateMappingGLES.cpp
++++ b/GPU/GLES/StateMappingGLES.cpp
+@@ -176,7 +176,7 @@
+ 				}
+ 			}
+ 
+-			if (blendState.blendEnabled) {
++			if (blendState.blendEnabled && !opaqueTextureState_) {
+ 				if (blendState.dirtyShaderBlendFixValues) {
+ 					// Not quite sure how necessary this is.
+ 					dirtyRequiresRecheck_ |= DIRTY_SHADERBLEND;
+@@ -191,7 +191,7 @@
+ 			}
+ 
+ 			int mask = (int)maskState.channelMask;
+-			if (blendState.blendEnabled) {
++			if (blendState.blendEnabled && !opaqueTextureState_) {
+ 				renderManager->SetBlendAndMask(mask, blendState.blendEnabled,
+ 					glBlendFactorLookup[(size_t)blendState.srcColor], glBlendFactorLookup[(size_t)blendState.dstColor],
+ 					glBlendFactorLookup[(size_t)blendState.srcAlpha], glBlendFactorLookup[(size_t)blendState.dstAlpha],

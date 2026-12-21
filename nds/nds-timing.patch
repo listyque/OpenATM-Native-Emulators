@@ -1,0 +1,182 @@
+diff --git a/desmume/src/NDSSystem.cpp b/desmume/src/NDSSystem.cpp
+index 776d8e2..50e2a89 100644
+--- a/desmume/src/NDSSystem.cpp
++++ b/desmume/src/NDSSystem.cpp
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include "NDSSystem.h"
++#include "nds-timing.h"
+ 
+ #include <string.h>
+ #include <stdlib.h>
+@@ -1220,7 +1221,10 @@ static void execHardware_hblank()
+ 	//scroll regs for the next scanline
+ 	if(nds.VCount<192)
+ 	{
++      const uint64_t start = nds_timing_active ? nds_now_us() : 0;
+       GPU->RenderLine(nds.VCount, frameSkipper.ShouldSkip2D());
++      if (nds_timing_active)
++         nds_scanline_us += nds_now_us() - start;
+ 
+ 		//trigger hblank dmas
+ 		//but notice, we do that just after we finished drawing the line
+@@ -1374,6 +1378,14 @@ static void execHardware_hstart_irq()
+ 	execHardware_hstart_vcount_irq();
+ }
+ 
++static void finish_geometry_frame()
++{
++   const uint64_t start = nds_timing_active ? nds_now_us() : 0;
++   gfx3d_VBlankEndSignal(frameSkipper.ShouldSkip3D());
++   if (nds_timing_active)
++      nds_submit3d_us += nds_now_us() - start;
++}
++
+ static void execHardware_hstart()
+ {
+ 	nds.VCount++;
+@@ -1382,7 +1394,7 @@ static void execHardware_hstart()
+    {
+       case 214:
+          if (CommonSettings.rigorous_timing)
+-            gfx3d_VBlankEndSignal(frameSkipper.ShouldSkip3D());
++            finish_geometry_frame();
+          break;
+       case 263:
+          //when the vcount hits 263 it rolls over to 0
+@@ -1393,7 +1405,7 @@ static void execHardware_hstart()
+          //they shouldnt be changing any textures at 262 but they might accidentally still be at 214
+          //so..
+          if (!CommonSettings.rigorous_timing)
+-            gfx3d_VBlankEndSignal(frameSkipper.ShouldSkip3D());
++            finish_geometry_frame();
+ 
+          //when the vcount hits 262, vblank ends (oam pre-renders by one scanline)
+          execHardware_hstart_vblankEnd();
+diff --git a/desmume/src/libretro/libretro.cpp b/desmume/src/libretro/libretro.cpp
+index 4d32d23..c193b74 100644
+--- a/desmume/src/libretro/libretro.cpp
++++ b/desmume/src/libretro/libretro.cpp
+@@ -17,6 +17,15 @@
+ #include "SPU.h"
+ #include "emufile.h"
+ #include "common.h"
++#include "nds-timing.h"
++#include <inttypes.h>
++
++bool nds_timing_active;
++uint64_t nds_scanline_us;
++uint64_t nds_submit3d_us;
++static FILE *nds_csv;
++static uint64_t nds_previous_frame;
++static unsigned nds_profile_tick;
+ 
+ #define LAYOUTS_MAX 9
+ 
+@@ -100,6 +109,8 @@ static inline int32_t Saturate(int32_t min, int32_t max, int32_t aValue)
+ 
+ static int32_t TouchX;
+ static int32_t TouchY;
++static bool trace_touch;
++static bool previous_touch;
+ 
+ static const uint32_t FramesWithPointerBase = 60 * 10;
+ static int32_t FramesWithPointer;
+@@ -1210,6 +1221,17 @@ void retro_init (void)
+     Change3DCoreWithFallback(GPU3D_SWRAST);
+ 
+     backup_setManualBackupType(MC_TYPE_AUTODETECT);
++    const char *profile = getenv("OPENATM_NDS_TIMING");
++    if (profile && *profile)
++    {
++        nds_csv = fopen(profile, "w");
++        nds_timing_active = nds_csv != NULL;
++        if (nds_timing_active)
++            fputs("tick,frame_interval_us,emu_us,emu_thread_us,scanline_us,submit3d_us,mix_and_copy_us,video_us,submitted\n", nds_csv);
++    }
++    trace_touch = getenv("OPENATM_NDS_TOUCH_TRACE") != NULL;
++    nds_previous_frame = 0;
++    nds_profile_tick = 0;
+ 
+     msgbox = &msgBoxWnd;
+    check_system_specs();
+@@ -1218,6 +1240,10 @@ void retro_init (void)
+ void retro_deinit(void)
+ {
+     NDS_DeInit();
++    if (nds_csv)
++        fclose(nds_csv);
++    nds_csv = NULL;
++    nds_timing_active = false;
+ 
+ #ifdef PERF_TEST
+    rarch_perf_log();
+@@ -1457,8 +1483,6 @@ void retro_run (void)
+         //log_cb(RETRO_LOG_DEBUG, "%d %d.\n", GPU_LR_FRAMEBUFFER_NATIVE_WIDTH,GPU_LR_FRAMEBUFFER_NATIVE_HEIGHT);
+         //log_cb(RETRO_LOG_DEBUG, "%d %d.\n", analogX,analogY);
+ 
+-        have_touch = have_touch || input_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2);
+-
+         FramesWithPointer = (analogX || analogY) ? FramesWithPointerBase : FramesWithPointer;
+     
+    }
+@@ -1504,6 +1528,15 @@ void retro_run (void)
+       }
+    }
+ 
++   if (input_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2))
++   {
++      have_touch = true;
++      FramesWithPointer = FramesWithPointerBase;
++   }
++   if (trace_touch && have_touch != previous_touch)
++      fprintf(stderr, "[nds-touch] %s x=%d y=%d\n", have_touch ? "down" : "up", TouchX, TouchY);
++   previous_touch = have_touch;
++
+    if(have_touch)
+    {
+ 	   //Hybrid layout requires "rescaling" of coordinates. No idea how this works on actual touch screen - tested on PC with mousepad and emulated gamepad
+@@ -1612,7 +1645,13 @@ void retro_run (void)
+    if (skipped)
+       NDS_SkipNextFrame();
+ 
++   const uint64_t emu_start = nds_timing_active ? nds_now_us() : 0;
++   const uint64_t emu_cpu_start = nds_timing_active ? nds_now_us(CLOCK_THREAD_CPUTIME_ID) : 0;
++   nds_scanline_us = 0;
++   nds_submit3d_us = 0;
+    NDS_exec();
++   const uint64_t emu_end = nds_timing_active ? nds_now_us() : 0;
++   const uint64_t emu_cpu = nds_timing_active ? nds_now_us(CLOCK_THREAD_CPUTIME_ID) - emu_cpu_start : 0;
+    SPU_Emulate_user();
+ 
+    if (!skipped)
+@@ -1669,7 +1708,17 @@ void retro_run (void)
+ 		BlankScreenGap(layout.dst, layout.dst2, layout.pitch);
+ 	  }
+    }
++   const uint64_t video_start = nds_timing_active ? nds_now_us() : 0;
+    video_cb(skipped ? 0 : screen_buf, layout.width, layout.height, layout.pitch * 2);
++   if (nds_timing_active)
++   {
++      const uint64_t end = nds_now_us();
++      fprintf(nds_csv, "%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%d\n",
++              ++nds_profile_tick, nds_previous_frame ? end - nds_previous_frame : 0,
++              emu_end - emu_start, emu_cpu, nds_scanline_us, nds_submit3d_us,
++              video_start - emu_end, end - video_start, !skipped);
++      nds_previous_frame = end;
++   }
+    frameIndex = skipped ? frameIndex : 0;
+ }
+ 
+@@ -1727,6 +1776,10 @@ bool retro_load_game(const struct retro_game_info *game)
+ 
+    environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc);
+ 
++   TouchX = GPU_LR_FRAMEBUFFER_NATIVE_WIDTH / 2;
++   TouchY = GPU_LR_FRAMEBUFFER_NATIVE_HEIGHT / 2;
++   previous_touch = false;
++   FramesWithPointer = FramesWithPointerBase;
+    execute = NDS_LoadROM(game->path);
+ 
+    if (execute == -1)

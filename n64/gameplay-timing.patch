@@ -1,0 +1,28 @@
+diff --git a/runloop.c b/runloop.c
+--- a/runloop.c
++++ b/runloop.c
+@@ -11860,9 +11860,23 @@ bool core_run(void)
+       audio_driver_publish_runloop();
+ #ifdef HAVE_THREADS
+       /* One GL context handed between the threads: the core's for the
+        * frame, the video thread's between frames. */
+       video_thread_core_context_take();
+ #endif
+-      current_core->retro_run();
++      {
++         static int trace = -1;
++         static unsigned tick;
++         if (trace < 0)
++            trace = getenv("OPENATM_N64_TEST_REPLAY") != NULL;
++         if (trace)
++         {
++            retro_time_t started = cpu_features_get_time_usec();
++            current_core->retro_run();
++            RARCH_LOG("N64_TICK %u %" PRId64 " %" PRId64 "\n",
++                  ++tick, (int64_t)started, (int64_t)cpu_features_get_time_usec());
++         }
++         else
++            current_core->retro_run();
++      }
+ #ifdef HAVE_THREADS
+       video_thread_core_context_release();

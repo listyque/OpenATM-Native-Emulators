@@ -1,0 +1,457 @@
+--- a/Common/GPU/OpenGL/GLRenderManager.cpp
++++ b/Common/GPU/OpenGL/GLRenderManager.cpp
+@@ -13,6 +13,8 @@
+ #include "Common/Thread/ThreadUtil.h"
+ #include "Common/VR/PPSSPPVR.h"
+ 
++#include "Common/File/FileUtil.h"
++#undef fprintf  // Keep diagnostics on stderr when libretro redirects file IO.
+ #include "Common/Log.h"
+ #include "Common/TimeUtil.h"
+ #include "Common/MemoryUtil.h"
+@@ -538,6 +540,8 @@
+ 	const bool originalRead = read(original);
+ 	static const bool verifyOnly = std::getenv("OPENATM_PSP_FRAME_VERIFY") != nullptr;
+ 	if (verifyOnly) {
++		if (const char *path = std::getenv("OPENATM_PSP_FRAME_RGB_PATH"); path && originalRead)
++			File::WriteDataToFile(false, original.data(), pixels * sizeof(uint32_t), Path(path));
+ 		uint64_t rgbHash = 14695981039346656037ull;
+ 		size_t nonblack = 0;
+ 		for (uint32_t pixel : original) {
+--- a/GPU/GLES/TextureCacheGLES.cpp
++++ b/GPU/GLES/TextureCacheGLES.cpp
+@@ -15,7 +15,15 @@
+ // Official git repository and contact information can be found at
+ // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
+ 
++#include <cstdlib>
+ #include <cstring>
++#include <unordered_map>
++#include <unordered_set>
++
++#include "Common/File/FileUtil.h"
++#include "Common/GPU/OpenGL/GLFeatures.h"
++#include "Core/ELF/ParamSFO.h"
++#undef fprintf  // Keep diagnostics on stderr when libretro redirects file IO.
+ 
+ #include "ext/xxhash.h"
+ #include "Common/Common.h"
+@@ -218,7 +226,149 @@
+ 	render_->SetTextureSampler(TEX_SLOT_CLUT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, smooth ? GL_LINEAR : GL_NEAREST, smooth ? GL_LINEAR : GL_NEAREST, 0.0f);
+ }
+ 
++#if defined(__LIBRETRO__) && defined(__linux__)
++namespace {
++
++struct PVRTCLevel {
++	int width;
++	int height;
++	GLenum format;
++	std::string data;  // A separate allocation keeps the compressed blocks aligned.
++};
++
++// Archive index uses the identifiers from PPSSPP's ordinary texture captures.
++// The pack is immutable and retained once per launch, like the texture cache.
++class PVRTCPack {
++public:
++	void Load(const char *path) {
++		const std::string extensions = " " + g_all_gl_extensions + " ";
++		if (!gl_extensions.IsGLES || gl_extensions.gpuVendor != GPU_VENDOR_IMGTEC ||
++			extensions.find(" GL_IMG_texture_compression_pvrtc ") == std::string::npos) {
++			std::fprintf(stderr, "PSP_PVRTC_PACK unsupported=1\n");
++			return;
++		}
++		const uint64_t start = time_now_raw();
++		const Path file(path);
++		const auto size = File::GetFileSize(file);
++		if (size < 17 || size > 16 * 1024 * 1024 || !File::ReadBinaryFileToString(file, &bytes_) || !Parse()) {
++			levels_.clear();
++			keys_.clear();
++			addresses_.clear();
++			bytes_.clear();
++			std::fprintf(stderr, "PSP_PVRTC_PACK invalid=1\n");
++			return;
++		}
++		std::fprintf(stderr, "PSP_PVRTC_PACK levels=%zu bytes=%zu read_us=%llu\n", levels_.size(), bytes_.size(),
++			(unsigned long long)((time_now_raw() - start) / 1000));
++	}
++
++	bool HasAddress(u32 addr) const { return addresses_.count(addr & 0x3FFFFFFF) != 0; }
++
++	const PVRTCLevel *Find(const TexCacheEntry &entry, const BuildTexturePlan &plan, u64 key, TextureReplacer &replacer, bool trace) const {
++		if (levels_.empty() || game_ != g_paramSFO.GetDiscID())
++			return nullptr;
++		if (!keys_.count(key))
++			return nullptr;
++		if (plan.isVideo || plan.depth != 1 || plan.scaleFactor != 1 || plan.baseLevelSrc != 0 ||
++			plan.levelsToCreate != 1 || plan.levelsToLoad != 1 || plan.doReplace || plan.saveTexture || plan.decodeToClut8) {
++			if (trace)
++				std::fprintf(stderr, "PSP_PVRTC_SKIP key=%016llx levels=%d depth=%d video=%d scale=%d clut=%d\n",
++					(unsigned long long)key, plan.levelsToLoad, plan.depth, plan.isVideo, plan.scaleFactor, plan.decodeToClut8);
++			return nullptr;
++		}
++		auto it = levels_.find(TextureReplacer::HashName(key, entry.fullhash, 0));
++		u32 captureHash = entry.fullhash;
++		if (it == levels_.end()) {
++			// Captures use the replacement hash, which can differ for padded rows
++			// and swizzled images. Only calculate it on builds with a known address and palette.
++			captureHash = replacer.ComputeHash(entry.addr, entry.bufw, plan.w, plan.h, gstate.isTextureSwizzled(),
++				GETextureFormat(entry.format), entry.maxSeenV);
++			it = levels_.find(TextureReplacer::HashName(key, captureHash, 0));
++		}
++		const bool match = it != levels_.end() && it->second.width == plan.createW && it->second.height == plan.createH;
++		if (trace)
++			std::fprintf(stderr, "PSP_PVRTC_MATCH key=%016llx native=%08x capture=%08x size=%dx%d match=%d\n",
++				(unsigned long long)key, entry.fullhash, captureHash, plan.createW, plan.createH, match);
++		if (!match)
++			return nullptr;
++		return &it->second;
++	}
++
++private:
++	static uint32_t Read32(const char *data) {
++		const auto *b = reinterpret_cast<const uint8_t *>(data);
++		return b[0] | uint32_t(b[1]) << 8 | uint32_t(b[2]) << 16 | uint32_t(b[3]) << 24;
++	}
++
++	static bool ValidSize(uint32_t size) {
++		return size >= 8 && size <= 512 && (size & (size - 1)) == 0;
++	}
++
++	bool Parse() {
++		constexpr size_t keySize = 24, pvrSize = 52;
++		std::string_view stream(bytes_);
++		if (stream.substr(0, 8) != "PSPPVRT1")
++			return false;
++		game_ = stream.substr(8, 9);
++		stream.remove_prefix(17);
++		while (stream.size() >= keySize + pvrSize) {
++			const auto key = stream.substr(0, keySize);
++			const char *pvr = stream.data() + keySize;
++			const auto format = Read32(pvr + 8);
++			const auto height = Read32(pvr + 24);
++			const auto width = Read32(pvr + 28);
++			if (Read32(pvr) != 0x03525650 || Read32(pvr + 4) != 0 || (format != 2 && format != 3) ||
++				Read32(pvr + 12) != 0 || Read32(pvr + 16) != 0 || Read32(pvr + 20) != 0 ||
++				!ValidSize(width) || !ValidSize(height) || Read32(pvr + 32) != 1 || Read32(pvr + 36) != 1 ||
++				Read32(pvr + 40) != 1 || Read32(pvr + 44) != 1 || Read32(pvr + 48) != 0)
++				return false;
++			stream.remove_prefix(keySize + pvrSize);
++			const size_t size = width * height / 2;
++			if (stream.size() < size)
++				return false;
++			const GLenum glFormat = format == 2 ? 0x8C00 : 0x8C02;  // IMG_texture_compression_pvrtc
++			if (!levels_.emplace(key, PVRTCLevel{(int)width, (int)height, glFormat, std::string(stream.substr(0, size))}).second)
++				return false;
++			u64 index = 0;
++			for (char digit : key.substr(0, 16)) {
++				if (!((digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f')))
++					return false;
++				index = (index << 4) | (digit <= '9' ? digit - '0' : digit - 'a' + 10);
++			}
++			keys_.insert(index);
++			addresses_.insert(u32(index >> 32));
++			stream.remove_prefix(size);
++		}
++		return stream.empty() && !levels_.empty();
++	}
++
++	std::string bytes_;
++	std::string_view game_;
++	std::unordered_map<std::string_view, PVRTCLevel> levels_;
++	std::unordered_set<u64> keys_;
++	std::unordered_set<u32> addresses_;
++};
++
++struct TextureBuildTrace {
++	uint64_t start;
++	unsigned bytes = 0;
++	bool packed = false;
++	~TextureBuildTrace() {
++		if (start)
++			std::fprintf(stderr, "PSP_PVRTC_BUILD at_us=%llu us=%llu bytes=%u packed=%d\n",
++				(unsigned long long)(start / 1000), (unsigned long long)((time_now_raw() - start) / 1000),
++				bytes, packed);
++	}
++};
++
++}  // namespace
++#endif
++
+ void TextureCacheGLES::BuildTexture(TexCacheEntry *const entry) {
++#if defined(__LIBRETRO__) && defined(__linux__)
++	static const bool traceBuilds = std::getenv("OPENATM_PSP_PVRTC_TRACE") != nullptr;
++	TextureBuildTrace trace{traceBuilds ? time_now_raw() : 0};
++#endif
+ 	BuildTexturePlan plan;
+ 	if (!PrepareBuildTexture(plan, entry)) {
+ 		// We're screwed?
+@@ -272,6 +422,30 @@
+ 			entry->status |= TexCacheEntry::STATUS_NO_MIPS;
+ 		}
+ 	}
++
++#if defined(__LIBRETRO__) && defined(__linux__)
++	static PVRTCPack pack;
++	static const char *packPath = [] {
++		const char *path = std::getenv("OPENATM_PSP_PVRTC_PACK");
++		if (path)
++			pack.Load(path);
++		return path;
++	}();
++	const PVRTCLevel *packed = nullptr;
++	if (packPath && pack.HasAddress(entry->addr)) {
++		u64 captureKey = entry->CacheKey();
++		if (!plan.decodeToClut8 && gstate.isTextureFormatIndexed() && !replacer_.Enabled()) {
++			// Capture mode uses XXH32 for the CLUT. Keep XXH3 in the ordinary
++			// texture cache and calculate the capture key only for pack addresses.
++			const auto clutFormat = gstate.getClutPaletteFormat();
++			const u32 clutBaseBytes = gstate.getClutIndexStartPos() * (clutFormat == GE_CMODE_32BIT_ABGR8888 ? sizeof(u32) : sizeof(u16));
++			const u32 clutExtendedBytes = std::min(clutTotalBytes_ + clutBaseBytes, clutMaxBytes_);
++			const u32 captureClut = XXH32(clutBufRaw_, clutExtendedBytes, 0xC0108888) ^ gstate.clutformat;
++			captureKey = TexCacheEntry::CacheKey(entry->addr, entry->format, entry->dim, captureClut);
++		}
++		packed = pack.Find(*entry, plan, captureKey, replacer_, traceBuilds);
++	}
++#endif
+ 
+ 	if (plan.depth == 1) {
+ 		for (int i = 0; i < plan.levelsToLoad; i++) {
+@@ -309,6 +483,9 @@
+ 				dataSize = stride * mipHeight;
+ 			}
+ 
++#if defined(__LIBRETRO__) && defined(__linux__)
++			trace.bytes += dataSize;
++#endif
+ 			data = (u8 *)AllocateAlignedMemory(dataSize, 16);
+ 			_assert_msg_(data != nullptr, "Failed to allocate aligned memory for texture level %d: %d bytes (%dx%d)", i, (int)dataSize, mipWidth, mipHeight);
+ 
+@@ -320,6 +497,16 @@
+ 			LoadTextureLevel(*entry, data, dataSize, stride, plan, srcLevel, dstFmt, TexDecodeFlags::REVERSE_COLORS);
+ 
+ 			// NOTE: TextureImage takes ownership of data, so we don't free it afterwards.
++#if defined(__LIBRETRO__) && defined(__linux__)
++			if (packed) {
++				// Keep the decoded upload in the same queue entry. The driver
++				// can reject compressed input independently of extension discovery.
++				trace.packed = true;
++				render_->TextureImage(entry->textureName, i, mipWidth, mipHeight, 1, dstFmt, data, GLRAllocType::ALIGNED, false,
++					packed->format, reinterpret_cast<const uint8_t *>(packed->data.data()));
++				continue;
++			}
++#endif
+ 			render_->TextureImage(entry->textureName, i, mipWidth, mipHeight, 1, dstFmt, data, GLRAllocType::ALIGNED);
+ 		}
+ 
+@@ -332,6 +519,9 @@
+ 		int levelStride = stride * (plan.h * plan.scaleFactor);
+ 
+ 		size_t dataSize = levelStride * plan.depth;
++#if defined(__LIBRETRO__) && defined(__linux__)
++		trace.bytes += (unsigned)dataSize;
++#endif
+ 		u8 *data = (u8 *)AllocateAlignedMemory(dataSize, 16);
+ 		_assert_msg_(data != nullptr, "Failed to allocate aligned memory for 3d texture: %d bytes", (int)dataSize);
+ 		memset(data, 0, levelStride * plan.depth);
+--- a/GPU/Common/TextureReplacer.cpp
++++ b/GPU/Common/TextureReplacer.cpp
+@@ -505,7 +505,7 @@
+ }
+ 
+ u32 TextureReplacer::ComputeHash(u32 addr, int bufw, int w, int h, bool swizzled, GETextureFormat fmt, u16 maxSeenV) {
+-	_dbg_assert_msg_(replaceEnabled_ || saveEnabled_, "Replacement not enabled");
++	// SGX texture packs also use the capture hash without enabling texture dump or replacement.
+ 
+ 	// TODO: Take swizzled into account, like in QuickTexHash().
+ 	// Note: Currently, only the MLB games are known to need this.
+--- a/Common/GPU/OpenGL/GLQueueRunner.h
++++ b/Common/GPU/OpenGL/GLQueueRunner.h
+@@ -275,6 +275,8 @@
+ 			GLRAllocType allocType;
+ 			bool linearFilter;
+ 			uint8_t *data;  // owned, delete[]-d
++			GLenum compressedInternalFormat;
++			const uint8_t *compressedData;  // borrowed from the immutable pack
+ 		} texture_image;
+ 		struct {
+ 			GLRTexture *texture;
+--- a/Common/GPU/OpenGL/GLRenderManager.h
++++ b/Common/GPU/OpenGL/GLRenderManager.h
+@@ -423,7 +423,7 @@
+ 	}
+ 
+ 	// Takes ownership over the data pointer and delete[]-s it.
+-	void TextureImage(GLRTexture *texture, int level, int width, int height, int depth, Draw::DataFormat format, uint8_t *data, GLRAllocType allocType = GLRAllocType::NEW, bool linearFilter = false) {
++	void TextureImage(GLRTexture *texture, int level, int width, int height, int depth, Draw::DataFormat format, uint8_t *data, GLRAllocType allocType = GLRAllocType::NEW, bool linearFilter = false, GLenum compressedInternalFormat = 0, const uint8_t *compressedData = nullptr) {
+ 		GLRInitStep &step = initSteps_.push_uninitialized();
+ 		step.stepType = GLRInitStepType::TEXTURE_IMAGE;
+ 		step.texture_image.texture = texture;
+@@ -435,6 +435,8 @@
+ 		step.texture_image.depth = depth;
+ 		step.texture_image.allocType = allocType;
+ 		step.texture_image.linearFilter = linearFilter;
++		step.texture_image.compressedInternalFormat = compressedInternalFormat;
++		step.texture_image.compressedData = compressedData;
+ 	}
+ 
+ 	void TextureSubImage(int slot, GLRTexture *texture, int level, int x, int y, int width, int height, Draw::DataFormat format, uint8_t *data, GLRAllocType allocType = GLRAllocType::NEW) {
+--- a/Common/GPU/OpenGL/GLQueueRunner.cpp
++++ b/Common/GPU/OpenGL/GLQueueRunner.cpp
+@@ -364,35 +364,55 @@
+ 
+ 			// For things to show in RenderDoc, need to split into glTexImage2D(..., nullptr) and glTexSubImage.
+ 
+-			int blockSize = 0;
+-			bool bc = Draw::DataFormatIsBlockCompressed(step.texture_image.format, &blockSize);
+-
+-			GLenum internalFormat, format, type;
+-			int alignment;
+-			if (glSubmissionProfile && step.texture_image.data) {
+-				const auto &image = step.texture_image;
+-				++glSubmissionProfile->uploads;
+-				glSubmissionProfile->textureBytes += bc
+-					? uint64_t((image.width + 3) / 4) * ((image.height + 3) / 4) * image.depth * blockSize
+-					: uint64_t(image.width) * image.height * image.depth * Draw::DataFormatSizeInBytes(image.format);
+-			}
+-			Thin3DFormatToGLFormatAndType(step.texture_image.format, internalFormat, format, type, alignment);
+-			if (step.texture_image.depth == 1) {
+-				if (bc) {
+-					int dataSize = ((step.texture_image.width + 3) & ~3) * ((step.texture_image.height + 3) & ~3) * blockSize / 16;
+-					glCompressedTexImage2D(tex->target, step.texture_image.level, internalFormat,
+-						step.texture_image.width, step.texture_image.height, 0, dataSize, step.texture_image.data);
++			const auto &image = step.texture_image;
++			bool compressed = false;
++			if (image.compressedData) {
++				// The driver may still hold an error from an unrelated command.
++				for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {}
++				const int bytes = image.width * image.height / 2;
++				glCompressedTexImage2D(tex->target, image.level, image.compressedInternalFormat,
++					image.width, image.height, 0, bytes, image.compressedData);
++				const GLenum error = glGetError();
++				compressed = error == GL_NO_ERROR;
++				if (compressed && glSubmissionProfile) {
++					++glSubmissionProfile->uploads;
++					glSubmissionProfile->textureBytes += bytes;
++				}
++				std::fprintf(stderr, "PSP_PVRTC_UPLOAD at_us=%llu size=%dx%d format=0x%x bytes=%d ok=%d error=0x%x\n",
++					(unsigned long long)(time_now_raw() / 1000), image.width, image.height, image.compressedInternalFormat,
++					bytes, compressed, error);
++			}
++			if (!compressed) {
++				int blockSize = 0;
++				bool bc = Draw::DataFormatIsBlockCompressed(image.format, &blockSize);
++
++				GLenum internalFormat, format, type;
++				int alignment;
++				if (glSubmissionProfile && step.texture_image.data) {
++					const auto &image = step.texture_image;
++					++glSubmissionProfile->uploads;
++					glSubmissionProfile->textureBytes += bc
++						? uint64_t((image.width + 3) / 4) * ((image.height + 3) / 4) * image.depth * blockSize
++						: uint64_t(image.width) * image.height * image.depth * Draw::DataFormatSizeInBytes(image.format);
++				}
++				Thin3DFormatToGLFormatAndType(step.texture_image.format, internalFormat, format, type, alignment);
++				if (step.texture_image.depth == 1) {
++					if (bc) {
++						int dataSize = ((step.texture_image.width + 3) & ~3) * ((step.texture_image.height + 3) & ~3) * blockSize / 16;
++						glCompressedTexImage2D(tex->target, step.texture_image.level, internalFormat,
++							step.texture_image.width, step.texture_image.height, 0, dataSize, step.texture_image.data);
++					} else {
++						glTexImage2D(tex->target,
++							step.texture_image.level, internalFormat,
++							step.texture_image.width, step.texture_image.height, 0,
++							format, type, step.texture_image.data);
++					}
+ 				} else {
+-					glTexImage2D(tex->target,
++					glTexImage3D(tex->target,
+ 						step.texture_image.level, internalFormat,
+-						step.texture_image.width, step.texture_image.height, 0,
++						step.texture_image.width, step.texture_image.height, step.texture_image.depth, 0,
+ 						format, type, step.texture_image.data);
+ 				}
+-			} else {
+-				glTexImage3D(tex->target,
+-					step.texture_image.level, internalFormat,
+-					step.texture_image.width, step.texture_image.height, step.texture_image.depth, 0,
+-					format, type, step.texture_image.data);
+ 			}
+ 			allocatedTextures = true;
+ 			if (step.texture_image.allocType == GLRAllocType::ALIGNED) {
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -99,6 +99,10 @@
+ static bool show_upnp_port_option = true;
+ static bool show_detect_frame_rate_option = true;
+ static std::string changeProAdhocServer;
++
++static uint64_t pspColdStateStart;
++static uint64_t pspColdStateReady;
++static uint64_t pspColdFirstPresent;
+ 
+ void* unserialize_data = NULL;
+ size_t unserialize_size = 0;
+@@ -1869,6 +1873,15 @@
+ 
+    __CtrlSetAnalogXY(CTRL_STICK_LEFT, x_left, y_left);
+    __CtrlSetAnalogXY(CTRL_STICK_RIGHT, x_right, y_right);
++}
++
++static void RecordPSPColdPresent() {
++   if (pspColdStateReady && !pspColdFirstPresent) {
++      pspColdFirstPresent = time_now_raw();
++      log_cb(RETRO_LOG_INFO, "PSP_PVRTC_COLD state_begin_us=%llu state_ready_us=%llu first_present_us=%llu\n",
++         (unsigned long long)(pspColdStateStart / 1000), (unsigned long long)(pspColdStateReady / 1000),
++         (unsigned long long)(pspColdFirstPresent / 1000));
++   }
+ }
+ 
+ void retro_run(void)
+@@ -1971,6 +1984,7 @@
+          ctx->SwapBuffers();
+          sample.presentCpu = threadCpuNs() - presentCpu;
+          sample.presentWall = time_now_raw() - presentBegin;
++         RecordPSPColdPresent();
+          sample.sgxBusy = OpenATMPollSgxBusy();
+          static const unsigned captureSample = []() {
+             const char *value = std::getenv("OPENATM_PSP_TEST_CAPTURE_SAMPLE");
+@@ -1995,6 +2009,8 @@
+ 
+    VsyncSwapIntervalDetect();
+    ctx->SwapBuffers();
++   if (useEmuThread)
++      RecordPSPColdPresent();
+    upload_output_audio_buffer();
+ }
+ 
+@@ -2061,10 +2077,15 @@
+    if (useEmuThread)
+       EmuThreadPause(); // Does nothing if already paused
+ 
++   static const bool traceCold = std::getenv("OPENATM_PSP_PVRTC_TRACE") != nullptr;
++   if (traceCold && !pspColdStateStart)
++      pspColdStateStart = time_now_raw();
+    std::string errorString;
+    SaveState::SaveStart state;
+    bool retVal = CChunkFileReader::LoadPtr((u8 *)data, state, &errorString)
+       == CChunkFileReader::ERROR_NONE;
++   if (retVal && traceCold && !pspColdStateReady)
++      pspColdStateReady = time_now_raw();
+ 
+    if (useEmuThread)
+    {
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -1750,7 +1750,10 @@
+ 	size_t tagSize = 0;
+ 
+ 	BlockTransferLookup lookup;
+-	BlockTransferLookup *cached = OPENATM_GE_FAST() ? &lookup : nullptr;
++	// The after-copy lookup can observe changed framebuffer matching state.
++	// Keep the trial independently switchable for framebuffer comparisons.
++	static const bool testTransferLookup = std::getenv("OPENATM_PSP_GE_TRANSFER_LOOKUP") != nullptr;
++	BlockTransferLookup *cached = testTransferLookup && OPENATM_GE_FAST() ? &lookup : nullptr;
+ 	// Tell the framebuffer manager to take action if possible. If it does the entire thing, let's just return.
+ 	if (!framebufferManager_ || !framebufferManager_->NotifyBlockTransferBefore(dstBasePtr, dstStride, dstX, dstY, srcBasePtr, srcStride, srcX, srcY, width, height, bpp, skipDrawReason, cached)) {
+ 		// Transfer tags track debugger provenance. Keep them when detailed tracing or memory checks are enabled.

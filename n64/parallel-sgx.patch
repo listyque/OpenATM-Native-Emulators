@@ -1,0 +1,154 @@
+--- a/libretro/glsm/glsm.c
++++ b/libretro/glsm/glsm.c
+@@ -297,6 +297,13 @@
+ static GLuint frontend_framebuffer;
+ 
+ static GLenum active_texture;
++/* Glide64 sends all four settings at every bind. The state belongs to
++ * the texture object, even across texture units. Collisions just miss. */
++struct atm_sampler {
++   GLuint id;
++   GLint values[4];
++};
++static struct atm_sampler atm_samplers[4096];
+ static int window_first = 0;
+ /* the objects named are the lost context's: deleting them would delete
+  * whatever the new context has under those names */
+@@ -1077,6 +1084,7 @@
+    {
+       if (textures[i] == 0)
+          continue;
++      atm_samplers[textures[i] & 4095].id = 0;
+       /* GL unbinds a deleted texture from every unit; a name GL gives
+        * again must not look bound */
+       for (u = 0; u < 32; u++)
+@@ -1786,6 +1794,7 @@
+  */
+ void rglUniform1f(GLint location, GLfloat v0)
+ {
++   if (location == -1) return;
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || (u->uniform1f != v0)) {
+       glUniform1f(location, v0);
+@@ -1801,6 +1810,7 @@
+  */
+ void rglUniform1fv(GLint location,  GLsizei count,  const GLfloat *value)
+ {
++   if (location == -1) return;
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || count != 1 || (u->uniform1f != value[0])) {
+       glUniform1fv(location, count, value);
+@@ -1816,6 +1826,7 @@
+  */
+ void rglUniform1iv(GLint location,  GLsizei count,  const GLint *value)
+ {
++   if (location == -1) return;
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || count != 1 || (u->uniform1i != value[0])) {
+       glUniform1iv(location, count, value);
+@@ -1890,6 +1901,7 @@
+  */
+ void rglUniform1i(GLint location, GLint v0)
+ {
++   if (location == -1) return;
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || (u->uniform1i != v0)) {
+       glUniform1i(location, v0);
+@@ -1905,6 +1917,7 @@
+  */
+ void rglUniform2f(GLint location, GLfloat v0, GLfloat v1)
+ {
++   if (location == -1) return;
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || (u->uniform2f[0] != v0 || u->uniform2f[1] != v1)) {
+       glUniform2f(location, v0, v1);
+@@ -1923,6 +1936,7 @@
+  */
+ void rglUniform2i(GLint location, GLint v0, GLint v1)
+ {
++   if (location == -1) return;
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || (u->uniform2i[0] != v0 || u->uniform2i[1] != v1)) {
+       glUniform2i(location, v0, v1);
+@@ -1941,6 +1955,7 @@
+  */
+ void rglUniform2fv(GLint location, GLsizei count, const GLfloat *value)
+ {
++   if (location == -1) return;
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || count != 1 || (u->uniform2f[0] != value[0] || u->uniform2f[1] != value[1])) {
+       glUniform2fv(location, count, value);
+@@ -1959,6 +1974,7 @@
+  */
+ void rglUniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2)
+ {
++   if (location == -1) return;
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || (u->uniform3f[0] != v0 || u->uniform3f[1] != v1 || u->uniform3f[2] != v2)) {
+       glUniform3f(location, v0, v1, v2);
+@@ -1978,6 +1994,7 @@
+  */
+ void rglUniform3fv(GLint location, GLsizei count, const GLfloat *value)
+ {
++   if (location == -1) return;
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || count != 1 || (u->uniform3f[0] != value[0] || u->uniform3f[1] != value[1] || u->uniform3f[2] != value[2])) {
+       glUniform3fv(location, count, value);
+@@ -1997,6 +2014,7 @@
+  */
+ void rglUniform4i(GLint location, GLint v0, GLint v1, GLint v2, GLint v3)
+ {
++   if (location == -1) return;
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || (u->uniform4i[0] != v0 || u->uniform4i[1] != v1 || u->uniform4i[2] != v2 || u->uniform4i[3] != v3)) {
+       glUniform4i(location, v0, v1, v2, v3);
+@@ -2017,6 +2035,7 @@
+  */
+ void rglUniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3)
+ {
++   if (location == -1) return;
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || (u->uniform4f[0] != v0 || u->uniform4f[1] != v1 || u->uniform4f[2] != v2 || u->uniform4f[3] != v3)) {
+       glUniform4f(location, v0, v1, v2, v3);
+@@ -2037,6 +2056,7 @@
+  */
+ void rglUniform4fv(GLint location, GLsizei count, const GLfloat *value)
+ {
++   if (location == -1) return;
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || count != 1 || (u->uniform4f[0] != value[0] || u->uniform4f[1] != value[1] || u->uniform4f[2] != value[2] || u->uniform4f[3] != value[3])) {
+       glUniform4fv(location, count, value);
+@@ -2660,6 +2680,25 @@
+ 
+ void rglTexParameteri( GLenum target, GLenum pname, GLint param )
+ {
++   if (target == GL_TEXTURE_2D && active_texture < 32 &&
++       gl_state.bind_textures.target[active_texture] == target)
++   {
++      GLuint id = gl_state.bind_textures.ids[active_texture];
++      unsigned index = pname - GL_TEXTURE_MAG_FILTER;
++      /* MAG_FILTER, MIN_FILTER, WRAP_S and WRAP_T are contiguous.
++       * Valid filter and wrap enums are all nonzero. */
++      if (id && index < 4 && param)
++      {
++         struct atm_sampler *slot = &atm_samplers[id & 4095];
++         if (slot->id != id)
++         {
++            memset(slot, 0, sizeof(*slot));
++            slot->id = id;
++         }
++         if (slot->values[index] == param) return;
++         slot->values[index] = param;
++      }
++   }
+    glTexParameteri(target, pname, param);
+ }
+ 
+@@ -2702,6 +2741,7 @@
+ 
+ static void glsm_state_setup(void)
+ {
++   memset(atm_samplers, 0, sizeof(atm_samplers));
+ #ifdef HAVE_OPENGLES
+    m_glDrawRangeElementsBaseVertex = (PFNGLDRAWRANGEELEMENTSBASEVERTEXPROC)glsm_get_proc_address("glDrawRangeElementsBaseVertex");
+    m_glBufferStorage = (PFNGLBUFFERSTORAGEEXTPROC)glsm_get_proc_address("glBufferStorageEXT");

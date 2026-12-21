@@ -1,0 +1,15 @@
+diff --git a/udev_device.c b/udev_device.c
+--- a/udev_device.c
++++ b/udev_device.c
+@@ -466,6 +466,11 @@ static void set_properties_from_evdev(struct udev_device *udev_device)
+             }
+             else {
+                 udev_list_entry_add(&udev_device->properties, "ID_INPUT_JOYSTICK", "1", 0);
++                const char *name = udev_device_get_sysattr_value(parent, "name");
++                /* The OpenATM keypad exposes some gamepad buttons as KEY_*. */
++                if (name && strcmp(name, "atc2603c-adckeypad") == 0) {
++                    return;
++                }
+             }
+         }
+         else if (test_bit(abs_bits, ABS_Y) && test_bit(abs_bits, ABS_X)) {

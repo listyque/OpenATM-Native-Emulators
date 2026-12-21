@@ -1,0 +1,21 @@
+diff --git a/drivers/sgx540/wsegl-fbdev.c b/drivers/sgx540/wsegl-fbdev.c
+index 18936f3..6ef026b 100644
+--- a/drivers/sgx540/wsegl-fbdev.c
++++ b/drivers/sgx540/wsegl-fbdev.c
+@@ -119,6 +119,7 @@ static void *lcd_flip_worker(void *arg)
+ 	uint64_t fence_ns = 0, pan_ns = 0;
+ 	unsigned samples = 0;
+ 	const int profile = w->async && getenv("OG_SGX_PROFILE");
++	const int uncap = getenv("PCSX_UNCAP") != NULL;
+ 	pthread_mutex_lock(&w->flip_lock);
+ 	for (;;) {
+ 		while (!w->lcd.count && !w->flip_stop)
+@@ -133,7 +134,7 @@ static void *lcd_flip_worker(void *arg)
+ 		int ready = !w->async || wait_write(w, row, flip.write);
+ 		uint64_t checked = (profile || id) ? now() : 0;
+ 		int result;
+-		if (ready) result = pan_page(w, row, flip.pixel_exact);
++		if (ready) result = uncap ? 0 : pan_page(w, row, flip.pixel_exact);
+ 		else { errno = ETIMEDOUT; result = -1; }
+ 		for (unsigned retry = 0; result && errno == EBUSY && retry < 80; retry++) {
+ 			nanosleep(&(const struct timespec){0, 500000}, NULL);

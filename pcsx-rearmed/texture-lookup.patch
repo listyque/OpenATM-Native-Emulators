@@ -1,0 +1,72 @@
+--- a/plugins/gpu-gles/gpuTexture.c
++++ b/plugins/gpu-gles/gpuTexture.c
+@@ -633,9 +633,13 @@
+ ////////////////////////////////////////////////////////////////////////
+ 
++static unsigned pcsx_lookup_gen = 1;
++static inline void pcsx_bump_lookup_gen(void) { if (!++pcsx_lookup_gen) pcsx_lookup_gen = 1; }
++
+ void ResetTextureArea(BOOL bDelTex)
+ {
+  int i,j;textureSubCacheEntryS * tss;EXLong * lu;
+  textureWndCacheEntry * tsx;
+  //----------------------------------------------------//
++ pcsx_bump_lookup_gen();
+ 
+  dwTexPageComp=0;
+@@ -3510,6 +3514,7 @@
+ 
+ void DoTexGarbageCollection(void)
+ {
+  static unsigned short LRUCleaned=0;
++ pcsx_bump_lookup_gen();
+  unsigned short iC,iC1,iC2;
+  int i,j,iMax;textureSubCacheEntryS * tsb;
+@@ -3565,4 +3570,8 @@
+  unsigned char cXAdj,cYAdj;
+ 
++ // A hint is valid until cache entries move or are invalidated.
++ struct lookup_hint { unsigned rect, clut, page, mode, index, generation; };
++ static struct lookup_hint hints[4096];
++ struct lookup_hint *hint = NULL;
+  npos.l=*((unsigned int *)&gl_ux[4]);
+ 
+@@ -3581,4 +3590,20 @@
+    do
+     {
++   if (i == iMax && pcsx_texture_lookup) {
++    unsigned key = (npos.l ^ GivenClutId ^ (GlobalTexturePage * 31u)) * 2654435761u;
++    hint = &hints[key >> 20];
++    ++pcsx_lookup_probes;
++    if (hint->generation == pcsx_lookup_gen && hint->rect == npos.l && hint->clut == GivenClutId &&
++        hint->page == GlobalTexturePage && hint->mode == TextureMode &&
++        hint->index > 0 && hint->index <= iMax) {
++     textureSubCacheEntryS *entry = tsg + hint->index;
++     // VRAM invalidation clears individual entries by zeroing ClutID.
++     if (GivenClutId && entry->ClutID == GivenClutId && INCHECK(entry->pos,npos)) {
++      tsb = entry;
++      hint = NULL;
++      ++pcsx_lookup_hits;
++     }
++    }
++   }
+      if(GivenClutId==tsb->ClutID &&
+         (INCHECK(tsb->pos,npos)))
+@@ -3585,4 +3610,6 @@
+       {
+         {
++         if (hint)
++          *hint = (struct lookup_hint){npos.l, GivenClutId, GlobalTexturePage, TextureMode, tsb-tsg, pcsx_lookup_gen};
+          cx=tsb->pos.c[3]-tsb->posTX;
+          cy=tsb->pos.c[1]-tsb->posTY;
+@@ -3623,4 +3650,5 @@
+    iMax++;
+    if(iMax>=SOFFB-2) 
+     {
++     pcsx_bump_lookup_gen();
+      if(iTexGarbageCollection)                         // gc mode?
+@@ -4000,3 +4028,4 @@
+ void CompressTextureSpace(void)
+ {
++ pcsx_bump_lookup_gen();
+  textureSubCacheEntryS * tsx, * tsg, * tsb;

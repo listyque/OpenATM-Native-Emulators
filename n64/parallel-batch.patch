@@ -1,0 +1,318 @@
+--- a/mupen64plus-video-rice/src/RiceGLDraw.c
++++ b/mupen64plus-video-rice/src/RiceGLDraw.c
+@@ -62,10 +62,16 @@
+           windowSetting.vpWidthW, windowSetting.vpHeightW);
+ }
+ 
++#include "parallel-rice-batch.h"
+ void RiceGL_DrawTris(void)
+ {
+     RICE_VK(rice_vk_draw_tris());
+     RiceGL_ViewportN64();
++    if (options.enableHackForGames == HACK_REVERSE_XY_COOR && gRSP.numVertices <= 1000) {
++        atm_rice_append();
++        return;
++    }
++    atm_rice_flush();
+ 
+     /* Enable and point the vertex attribute arrays for the geometry draw.
+      * They are otherwise only set up on a shader-combiner change, but the
+@@ -94,6 +100,7 @@
+ 
+ void RiceGL_DrawTexRect(void)
+ {
++    atm_rice_flush();
+     const TLITVERTEX *v = g_texRectTVtx;
+     GLboolean cullface;
+     float depth, w, h;
+@@ -141,6 +148,7 @@
+ 
+ void RiceGL_DrawFillRect(float x0, float y0, float x1, float y1, uint32_t color, float depth)
+ {
++    atm_rice_flush();
+     float a = (color>>24)/255.0f;
+     float r = ((color>>16)&0xFF)/255.0f;
+     float g = ((color>>8)&0xFF)/255.0f;
+@@ -190,6 +198,7 @@
+ 
+ void RiceGL_DrawSimple2DTexture(void)
+ {
++    atm_rice_flush();
+     const TLITVERTEX *v = g_texRectTVtx;
+     float a, r, g, b, w, h;
+     GLboolean cullface;
+@@ -242,6 +251,7 @@
+ 
+ void RiceGL_DrawSpriteR(const float color[4])
+ {
++    atm_rice_flush();
+     const TLITVERTEX *v = g_texRectTVtx;
+     float w, h;
+     GLboolean cullface;
+--- a/libretro/glsm/glsm.c
++++ b/libretro/glsm/glsm.c
+@@ -301,6 +301,7 @@
+ /* the objects named are the lost context's: deleting them would delete
+  * whatever the new context has under those names */
+ static int resetting_context = 0;
++extern void atm_rice_flush(void);
+ 
+ void glsm_abandon_objects(bool abandon)
+ {
+@@ -408,6 +409,7 @@
+ void rglClear(GLbitfield mask)
+ {
+    bindFBO(GL_FRAMEBUFFER);
++   atm_rice_flush();
+    glClear(mask);
+ }
+ 
+@@ -450,6 +452,7 @@
+   	const GLvoid * pixels)
+ {
+    ++atm_uploads; atm_texels += width*height;
++   atm_rice_flush();
+    glTexSubImage2D(target, level, xoffset, yoffset,
+          width, height, format, type, pixels);
+ }
+@@ -491,6 +494,7 @@
+ #else
+    bindFBO(GL_READ_FRAMEBUFFER);
+ #endif
++   atm_rice_flush();
+    glReadPixels(x, y, width, height, format, type, data);
+ }
+ 
+@@ -559,6 +563,7 @@
+    if (gl_state.depth_range[0] == zNear && gl_state.depth_range[1] == zFar)
+       return;
+ #ifdef HAVE_OPENGLES
++   atm_rice_flush();
+    glDepthRangef(zNear, zFar);
+ #else
+    glDepthRange(zNear, zFar);
+@@ -576,6 +581,7 @@
+ {
+    if (gl_state.front_face != mode)
+    {
++      atm_rice_flush();
+       glFrontFace(mode);
+       gl_state.front_face = mode;
+    }
+@@ -590,6 +596,7 @@
+ {
+    if (gl_state.depth_func != func)
+    {
++      atm_rice_flush();
+       glDepthFunc(func);
+       gl_state.depth_func = func;
+    }
+@@ -606,6 +613,7 @@
+    if (gl_state.color_mask[0] != red || gl_state.color_mask[1] != green
+          || gl_state.color_mask[2] != blue || gl_state.color_mask[3] != alpha)
+    {
++      atm_rice_flush();
+       glColorMask(red, green, blue, alpha);
+       gl_state.color_mask[0] = red;
+       gl_state.color_mask[1] = green;
+@@ -623,6 +631,7 @@
+ {
+    if (gl_state.cull_face != mode)
+    {
++      atm_rice_flush();
+       glCullFace(mode);
+       gl_state.cull_face = mode;
+    }
+@@ -701,6 +710,7 @@
+    if (!gl_state.scissor.used || gl_state.scissor.x != x || gl_state.scissor.y != y
+          || gl_state.scissor.w != width || gl_state.scissor.h != height)
+    {
++      atm_rice_flush();
+       glScissor(x, y, width, height);
+       gl_state.scissor.used = true;
+       gl_state.scissor.x    = x;
+@@ -720,6 +730,7 @@
+    if (!gl_state.viewport.used || gl_state.viewport.x != x || gl_state.viewport.y != y
+          || gl_state.viewport.w != width || gl_state.viewport.h != height)
+    {
++      atm_rice_flush();
+       glViewport(x, y, width, height);
+       gl_state.viewport.used = true;
+       gl_state.viewport.x    = x;
+@@ -746,6 +757,7 @@
+    if (gl_state.blend_func[0] != srcRGB || gl_state.blend_func[1] != dstRGB
+          || gl_state.blend_func[2] != srcAlpha || gl_state.blend_func[3] != dstAlpha)
+    {
++      atm_rice_flush();
+       glBlendFuncSeparate(srcRGB, dstRGB, srcAlpha, dstAlpha);
+       gl_state.blend_func[0] = srcRGB;
+       gl_state.blend_func[1] = dstRGB;
+@@ -780,6 +792,7 @@
+    {
+       /* past the units glsm keeps */
+       bindFBO(GL_FRAMEBUFFER);
++      atm_rice_flush();
+       glBindTexture(target, texture);
+       return;
+    }
+@@ -787,6 +800,7 @@
+          || gl_state.bind_textures.target[active_texture] != target)
+    {
+       bindFBO(GL_FRAMEBUFFER);
++      atm_rice_flush();
+       glBindTexture(target, texture);
+       gl_state.bind_textures.ids[active_texture]    = texture;
+       gl_state.bind_textures.target[active_texture] = target;
+@@ -837,7 +851,10 @@
+    if (gl_state.cap_state[cap] != 0)
+    {
+       if (gl_state.cap_translate[cap])
++      {
++         atm_rice_flush();
+          glDisable(gl_state.cap_translate[cap]);
++      }
+       gl_state.cap_state[cap] = 0;
+    }
+ }
+@@ -852,7 +869,10 @@
+    if (gl_state.cap_state[cap] != 1)
+    {
+       if (gl_state.cap_translate[cap])
++      {
++         atm_rice_flush();
+          glEnable(gl_state.cap_translate[cap]);
++      }
+       gl_state.cap_state[cap] = 1;
+    }
+ }
+@@ -869,6 +889,7 @@
+    if(gl_state.program != program)
+    {
+       gl_state.program = program;
++      atm_rice_flush();
+       glUseProgram(program);
+    }
+ }
+@@ -882,6 +903,7 @@
+ {
+    if (gl_state.depth_mask != flag)
+    {
++      atm_rice_flush();
+       glDepthMask(flag);
+       gl_state.depth_mask = flag;
+    }
+@@ -1091,6 +1113,7 @@
+             fb_records[f].depth_attachment = 0;
+       }
+    }
++   atm_rice_flush();
+    glDeleteTextures(n, textures);
+ }
+ 
+@@ -1645,6 +1668,10 @@
+ {
+    if (name < MAX_ATTRIB)
+    {
++      if (gl_state.attrib_pointer.used[name] && gl_state.attrib_pointer.size[name] == size &&
++          gl_state.attrib_pointer.type[name] == type && gl_state.attrib_pointer.normalized[name] == normalized &&
++          gl_state.attrib_pointer.stride[name] == stride && gl_state.attrib_pointer.pointer[name] == pointer &&
++          gl_state.attrib_pointer.buffer[name] == gl_state.array_buffer) return;
+       gl_state.attrib_pointer.used[name]       = 1;
+       gl_state.attrib_pointer.size[name]       = size;
+       gl_state.attrib_pointer.type[name]       = type;
+@@ -1789,6 +1816,7 @@
+ {
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || (u->uniform1f != v0)) {
++      atm_rice_flush();
+       glUniform1f(location, v0);
+       if (u) u->uniform1f = v0;
+    }
+@@ -1819,6 +1847,7 @@
+ {
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || count != 1 || (u->uniform1i != value[0])) {
++      atm_rice_flush();
+       glUniform1iv(location, count, value);
+       if (u) u->uniform1i = value[0];
+    }
+@@ -1893,6 +1922,7 @@
+ {
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || (u->uniform1i != v0)) {
++      atm_rice_flush();
+       glUniform1i(location, v0);
+       if (u) u->uniform1i = v0;
+    }
+@@ -1908,6 +1938,7 @@
+ {
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || (u->uniform2f[0] != v0 || u->uniform2f[1] != v1)) {
++      atm_rice_flush();
+       glUniform2f(location, v0, v1);
+       if (u) {
+          u->uniform2f[0] = v0;
+@@ -2020,6 +2051,7 @@
+ {
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || (u->uniform4f[0] != v0 || u->uniform4f[1] != v1 || u->uniform4f[2] != v2 || u->uniform4f[3] != v3)) {
++      atm_rice_flush();
+       glUniform4f(location, v0, v1, v2, v3);
+       if (u) {
+          u->uniform4f[0] = v0;
+@@ -2040,6 +2072,7 @@
+ {
+    struct gl_program_uniforms *u = glsm_uniform_slot(location);
+    if (!u || count != 1 || (u->uniform4f[0] != value[0] || u->uniform4f[1] != value[1] || u->uniform4f[2] != value[2] || u->uniform4f[3] != value[3])) {
++      atm_rice_flush();
+       glUniform4fv(location, count, value);
+       if (u) {
+          u->uniform4f[0] = value[0];
+@@ -2059,6 +2092,7 @@
+ {
+    if (gl_state.polygon_offset[0] != factor || gl_state.polygon_offset[1] != units)
+    {
++      atm_rice_flush();
+       glPolygonOffset(factor, units);
+       gl_state.polygon_offset[0] = factor;
+       gl_state.polygon_offset[1] = units;
+@@ -2088,6 +2122,7 @@
+  */
+ void rglBindFramebuffer(GLenum target, GLuint framebuffer)
+ {
++   atm_rice_flush();
+    if (framebuffer == 0)
+       framebuffer = default_framebuffer;
+ 
+@@ -2661,6 +2696,7 @@
+ 
+ void rglTexParameteri( GLenum target, GLenum pname, GLint param )
+ {
++   atm_rice_flush();
+    glTexParameteri(target, pname, param);
+ }
+ 
+@@ -2671,6 +2707,7 @@
+                     const GLvoid *pixels )
+ {
+    if (pixels) { ++atm_uploads; atm_texels += width*height; }
++   atm_rice_flush();
+    glTexImage2D(target, level, internalFormat, width, height, border, format, type, pixels);
+ }
+ 
+@@ -2997,6 +3034,7 @@
+  * left as they were. */
+ void glsm_draw_target_present(void)
+ {
++   atm_rice_flush();
+ #ifdef GLSM_HAVE_BLIT
+    int scissor_on;
+ #else
+@@ -3297,6 +3335,7 @@
+ 
+ static void glsm_state_unbind(void)
+ {
++   atm_rice_flush();
+    unsigned i;
+    int t;
+    struct gl_cached_state defaults;

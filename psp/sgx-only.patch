@@ -1,0 +1,37 @@
+diff --git a/libretro/LibretroGraphicsContext.cpp b/libretro/LibretroGraphicsContext.cpp
+--- a/libretro/LibretroGraphicsContext.cpp
++++ b/libretro/LibretroGraphicsContext.cpp
+@@ -113,7 +113,7 @@ LibretroGraphicsContext *LibretroGraphicsContext::CreateGraphicsContext() {
+ 	}
+ #endif
+ 
+-	if (preferred == RETRO_HW_CONTEXT_DUMMY || preferred == RETRO_HW_CONTEXT_OPENGL || preferred == RETRO_HW_CONTEXT_OPENGLES3) {
++	if (preferred == RETRO_HW_CONTEXT_DUMMY || preferred == RETRO_HW_CONTEXT_OPENGL || preferred == RETRO_HW_CONTEXT_OPENGLES2 || preferred == RETRO_HW_CONTEXT_OPENGLES3) {
+ 		ctx = new LibretroGLContext();
+ 
+ 		if (ctx->Init()) {
+@@ -141,9 +141,7 @@ LibretroGraphicsContext *LibretroGraphicsContext::CreateGraphicsContext() {
+ 	}
+ #endif
+ 
+-	ctx = new LibretroSoftwareContext();
+-	ctx->Init();
+-	return ctx;
++	return nullptr;
+ }
+ 
+ std::vector<u32> TranslateDebugBufferToCompare(const GPUDebugBuffer *buffer, u32 stride, u32 h) {
+diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -1516,6 +1516,10 @@ bool retro_load_game(const struct retro_game_info *game)
+    retro_check_backend();
+ 
+    ctx       = LibretroGraphicsContext::CreateGraphicsContext();
++   if (!ctx) {
++      ERROR_LOG(Log::System, "Could not initialize the PPSSPP hardware graphics context");
++      return false;
++   }
+ 
+    INFO_LOG(Log::System, "Using %s backend", ctx->Ident());
+ 

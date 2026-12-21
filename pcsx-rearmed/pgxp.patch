@@ -1,0 +1,538 @@
+diff --git a/frontend/libretro.c b/frontend/libretro.c
+index 0f799012..367ad6cb 100644
+--- a/frontend/libretro.c
++++ b/frontend/libretro.c
+@@ -51,6 +51,10 @@
+ 
+ #include <libretro.h>
+ #include "pcsx-stage-profile.h"
++#include "pcsx-pgxp.h"
++
++extern struct pcsx_pgxp_table pcsx_pgxp_state;
++extern int pcsx_pgxp_enabled;
+ #include "libretro_core_options.h"
+ 
+ #ifdef USE_LIBRETRO_VFS
+@@ -2220,11 +2224,22 @@ bool retro_load_game(const struct retro_game_info *info)
+    plugin_call_rearmed_cbs();
+    openatm_present = NULL;
+    openatm_profile = NULL;
++   pcsx_pgxp_enabled = 0;
+    frame_timing = getenv("PCSX_FRAME_TIMING") != NULL;
+    execute_us = 0;
+    if (getenv("PCSX_GPU_PLUGIN") && GPU_open != NULL) {
+       extern void *hGPUDriver;
+       unsigned long display = 0;
++      const char *pgxp_env = getenv("PCSX_PGXP");
++      void (*set_pgxp)(void *) = SysLoadSym(hGPUDriver, "PCSXSetPgxpTable");
++      if (pgxp_env && strcmp(pgxp_env, "1") == 0 && set_pgxp) {
++         pcsx_pgxp_init(&pcsx_pgxp_state);
++         pcsx_pgxp_state.profile = getenv("PCSX_PROFILE") != NULL;
++         pcsx_pgxp_enabled = 1;
++         set_pgxp(&pcsx_pgxp_state);
++      } else if (set_pgxp) {
++         set_pgxp(NULL);
++      }
+       openatm_present = SysLoadSym(hGPUDriver, "PCSXRenderEndFrame");
+       if (frame_timing)
+          openatm_profile = SysLoadSym(hGPUDriver, "PCSXRenderProfile");
+diff --git a/libpcsxcore/gte.c b/libpcsxcore/gte.c
+index ee088bb7..e8749636 100644
+--- a/libpcsxcore/gte.c
++++ b/libpcsxcore/gte.c
+@@ -33,6 +33,30 @@
+ #define GTE_LOG(...)
+ #endif
+ 
++#include "pcsx-pgxp.h"
++#ifndef FLAGLESS
++struct pcsx_pgxp_table pcsx_pgxp_state;
++int pcsx_pgxp_enabled = 0;
++
++void pcsx_pgxp_neon_store1(uint32_t sxy_word, uint32_t frac)
++{
++	pcsx_pgxp_store_packed(&pcsx_pgxp_state, sxy_word, (uint8_t)frac);
++}
++
++void pcsx_pgxp_neon_store3(const uint32_t *sxy, uint32_t packed)
++{
++	if (packed & (1u << 24))
++		pcsx_pgxp_store_packed(&pcsx_pgxp_state, sxy[0], (uint8_t)packed);
++	if (packed & (1u << 25))
++		pcsx_pgxp_store_packed(&pcsx_pgxp_state, sxy[1], (uint8_t)(packed >> 8));
++	if (packed & (1u << 26))
++		pcsx_pgxp_store_packed(&pcsx_pgxp_state, sxy[2], (uint8_t)(packed >> 16));
++}
++#else
++extern struct pcsx_pgxp_table pcsx_pgxp_state;
++extern int pcsx_pgxp_enabled;
++#endif
++
+ #ifdef FLAGLESS
+ #define NF _nf
+ #define NM(n) n##_nf
+@@ -592,8 +616,14 @@ static inline force_inline void gteRTPS(psxCP2Regs *regs, int shift, int lm)
+ 	gteSXY0 = gteSXY1;
+ 	gteSXY1 = gteSXY2;
+ 
+-	gteSX2 = limG1(&flags, mac0flags(&flags, gteOFX + (s64)gteIR1 * quotient) >> 16);
+-	gteSY2 = limG2(&flags, mac0flags(&flags, gteOFY + (s64)gteIR2 * quotient) >> 16);
++	{
++		s64 sx_fp = mac0flags(&flags, gteOFX + (s64)gteIR1 * quotient);
++		s64 sy_fp = mac0flags(&flags, gteOFY + (s64)gteIR2 * quotient);
++		gteSX2 = limG1(&flags, sx_fp >> 16);
++		gteSY2 = limG2(&flags, sy_fp >> 16);
++		if (pcsx_pgxp_enabled)
++			pcsx_pgxp_store(&pcsx_pgxp_state, sx_fp, gteSX2, sy_fp, gteSY2);
++	}
+ 
+ 	gteMAC0 = mac0 = mac0flags(&flags, gteDQB + (s64)gteDQA * quotient);
+ 	gteIR0 = limH(&flags, mac0 >> 12);
+@@ -628,8 +658,14 @@ static inline force_inline void gteRTPT(psxCP2Regs *regs, int shift, int lm)
+ 		sz3 = limD(&flags, sz3);
+ 		quotient = divide(&flags, h, sz3);
+ 		fSZ(v) = sz3;
+-		fSX(v) = limG1(&flags, mac0flags(&flags, gteOFX + (s64)ir1 * quotient) >> 16);
+-		fSY(v) = limG2(&flags, mac0flags(&flags, gteOFY + (s64)ir2 * quotient) >> 16);
++		{
++			s64 sx_fp = mac0flags(&flags, gteOFX + (s64)ir1 * quotient);
++			s64 sy_fp = mac0flags(&flags, gteOFY + (s64)ir2 * quotient);
++			fSX(v) = limG1(&flags, sx_fp >> 16);
++			fSY(v) = limG2(&flags, sy_fp >> 16);
++			if (pcsx_pgxp_enabled)
++				pcsx_pgxp_store(&pcsx_pgxp_state, sx_fp, fSX(v), sy_fp, fSY(v));
++		}
+ 	}
+ 
+ 	gteMAC1 = mac1;
+diff --git a/libpcsxcore/gte_neon.S b/libpcsxcore/gte_neon.S
+index 6bc24792..b17ef0bf 100644
+--- a/libpcsxcore/gte_neon.S
++++ b/libpcsxcore/gte_neon.S
+@@ -11,6 +11,8 @@
+ #ifdef FLAGLESS
+ #define gteRTPS_sf1lm0_neon gteRTPS_sf1lm0_nf_neon
+ #define gteRTPT_sf1lm0_neon gteRTPT_sf1lm0_nf_neon
++#define gteRTPS_sf1lm0_pgxp_neon gteRTPS_sf1lm0_nf_pgxp_neon
++#define gteRTPT_sf1lm0_pgxp_neon gteRTPT_sf1lm0_nf_pgxp_neon
+ #define F(...)
+ #else
+ #define F(code...) code
+@@ -39,7 +41,7 @@
+ 
+ .align 3
+ 
+-FUNCTION(gteRTPS_sf1lm0_neon): @ r0=CP2 (d,c),
++.macro gte_rtps_sf1lm0_body pgxp=0
+     vld1.16     {d16}, [r0, :64] @ VXYZ(0)
+     rtpx_preload               @ gteTR|XYZ -> q2,q3, ...
+     sub         r1, #0x7f000000
+@@ -151,8 +153,15 @@ FUNCTION(gteRTPS_sf1lm0_neon): @ r0=CP2 (d,c),
+     ldr         r3, [r0, #4*13]      @ gteSXY1
+     smlal       r9, r7, r2, r5       @ mac0_2 = gteDQB + gteDQA * quotient
+     ldr         r5, [r0, #4*14]      @ gteSXY2
++.if \pgxp
++    ubfx        r10, r1, #12, #4
++.endif
+     uxth        r1, r1,  ror #16
+     uxth        r6, r12, ror #16
++.if \pgxp
++    and         r12, r12, #0xf000
++    orr         r10, r10, r12, lsr #8
++.endif
+     str         r3, [r0, #4*12]      @ gteSXY0
+     pkhbt       r1, r1, r4, lsl #16  @ mac0_0 >> 16
+     pkhbt       r6, r6, r8, lsl #16
+@@ -179,6 +188,11 @@ FUNCTION(gteRTPS_sf1lm0_neon): @ r0=CP2 (d,c),
+  F( cmp         r4, r6       )
+  F( orrne       lr, #(1<<13) )       @ limG2
+     str         r7, [r0, #4*14]      @ gteSXY2
++.if \pgxp
++    teq         r1, r3
++    teqeq       r4, r6
++    orrne       r10, r10, #0x100
++.endif
+ 
+     cmp         r2, #0x1000
+     bic         r2, r5
+@@ -192,12 +206,27 @@ FUNCTION(gteRTPS_sf1lm0_neon): @ r0=CP2 (d,c),
+     orrne       lr, #(1<<31)
+     str         lr, [r0, #4*(32+31)] @ gteFLAG
+ #endif
++.if \pgxp
++    tst         r10, #0x100
++    ldreq       r0, [r0, #4*14]
++    andeq       r1, r10, #0xff
++    bleq        ESYM(pcsx_pgxp_neon_store1)
++.endif
+     pop         {r4-r10,pc}
++.endm
++
++FUNCTION(gteRTPS_sf1lm0_neon): @ r0=CP2 (d,c),
++    gte_rtps_sf1lm0_body 0
+     .size       gteRTPS_sf1lm0_neon, .-gteRTPS_sf1lm0_neon
+ 
+ .align 3
++FUNCTION(gteRTPS_sf1lm0_pgxp_neon): @ r0=CP2 (d,c),
++    gte_rtps_sf1lm0_body 1
++    .size       gteRTPS_sf1lm0_pgxp_neon, .-gteRTPS_sf1lm0_pgxp_neon
+ 
+-FUNCTION(gteRTPT_sf1lm0_neon): @ r0=CP2 (d,c),
++.align 3
++
++.macro gte_rtpt_sf1lm0_body pgxp=0
+     vld1.16     {d16-d18}, [r0, :64] @ VXYZ() 123
+     rtpx_preload
+     sub         r1, #0x7f000000
+@@ -405,6 +434,16 @@ FUNCTION(gteRTPT_sf1lm0_neon): @ r0=CP2 (d,c),
+     sxth        r10, r10
+     smlal       r5, r6, r10, r8      @ mac1_0
+     smlal       r7, r12,r11, r8      @ mac1_1
++.if \pgxp
++    ubfx        r10, r2, #12, #4
++    and         r11, r3, #0xf000
++    orr         r10, r10, r11, lsr #8
++    and         r11, r5, #0xf000
++    orr         r10, r10, r11, lsr #4
++    and         r11, r7, #0xf000
++    orr         r10, r10, r11
++    str         r10, [sp]
++.endif
+     ldrd        r10, r11, [r0, #4*9] @ gteIR|12 v2
+     uxth        r2, r2, ror #16
+     uxth        r3, r3, ror #16
+@@ -428,6 +467,16 @@ FUNCTION(gteRTPT_sf1lm0_neon): @ r0=CP2 (d,c),
+  F( orrlt       lr, #(1<<15) )
+     ssat        r8, #11, r3
+     ssat        r12,#11, r4
++.if \pgxp
++    ldr         r5, [sp]
++    teq         r1, r6
++    teqeq       r2, r7
++    orreq       r5, r5, #(1<<24)
++    teq         r3, r8
++    teqeq       r4, r12
++    orreq       r5, r5, #(1<<25)
++    str         r5, [sp]
++.endif
+  F( cmp         r1, r6       )
+  F( orrne       lr, #(1<<14) )       @ limG1 v0
+  F( cmp         r2, r7       )
+@@ -448,6 +497,13 @@ FUNCTION(gteRTPT_sf1lm0_neon): @ r0=CP2 (d,c),
+     mov         r12,r5, asr #31
+     smlal       r3, r4, r11, r9      @ mac2_1 = gteOFY + gteIR2 * quotient
+     smlal       r5, r12,r6,  r9      @ mac2_2 = gteDQB + gteDQA * quotient
++.if \pgxp
++    ldr         r10, [sp]
++    and         r11, r2, #0xf000
++    orr         r10, r10, r11, lsl #4
++    and         r11, r3, #0xf000
++    orr         r10, r10, r11, lsl #8
++.endif
+     uxth        r2, r2, ror #16
+     uxth        r3, r3, ror #16
+     str         r5, [r0, #4*24]      @ gteMAC0
+@@ -472,12 +528,16 @@ FUNCTION(gteRTPT_sf1lm0_neon): @ r0=CP2 (d,c),
+  F( cmp         r2, r5       )
+  F( orrne       lr, #(1<<13) )       @ limG2
+     str         r7, [r0, #4*14]      @ gteSXY2
++.if \pgxp
++    teq         r1, r4
++    teqeq       r2, r5
++    orreq       r10, r10, #(1<<26)
++.endif
+ 
+     cmp         r3, #0x1000
+     bic         r3, r6
+     movgt       r3, #0x1000
+  F( orrhi       lr, #(1<<12) )       @ limH
+-    add         sp, #12
+     strh        r3, [r0, #4*8]       @ gteIR0
+ #ifndef FLAGLESS
+     tst         lr, #0x01800000
+@@ -485,8 +545,24 @@ FUNCTION(gteRTPT_sf1lm0_neon): @ r0=CP2 (d,c),
+     orrne       lr, #(1<<31)
+     str         lr, [r0, #4*(32+31)] @ gteFLAG
+ #endif
++.if \pgxp
++    tst         r10, #0x07000000
++    addne       r0, r0, #4*12
++    movne       r1, r10
++    blne        ESYM(pcsx_pgxp_neon_store3)
++.endif
++    add         sp, #12
+     pop         {r4-r11,pc}
+-    .size	gteRTPT_sf1lm0_neon, .-gteRTPT_sf1lm0_neon
++.endm
++
++FUNCTION(gteRTPT_sf1lm0_neon): @ r0=CP2 (d,c),
++    gte_rtpt_sf1lm0_body 0
++    .size       gteRTPT_sf1lm0_neon, .-gteRTPT_sf1lm0_neon
++
++.align 3
++FUNCTION(gteRTPT_sf1lm0_pgxp_neon): @ r0=CP2 (d,c),
++    gte_rtpt_sf1lm0_body 1
++    .size       gteRTPT_sf1lm0_pgxp_neon, .-gteRTPT_sf1lm0_pgxp_neon
+ 
+ #ifdef __ELF__
+ .section .note.GNU-stack,"",%progbits
+diff --git a/libpcsxcore/gte_neon.h b/libpcsxcore/gte_neon.h
+index 9f46d4fd..6360f7c9 100644
+--- a/libpcsxcore/gte_neon.h
++++ b/libpcsxcore/gte_neon.h
+@@ -25,6 +25,10 @@ void gteRTPS_sf1lm0_neon(psxCP2Regs *cp2_regs, u32 opcode);
+ void gteRTPT_sf1lm0_neon(psxCP2Regs *cp2_regs, u32 opcode);
+ void gteRTPS_sf1lm0_nf_neon(psxCP2Regs *cp2_regs, u32 opcode);
+ void gteRTPT_sf1lm0_nf_neon(psxCP2Regs *cp2_regs, u32 opcode);
++void gteRTPS_sf1lm0_pgxp_neon(psxCP2Regs *cp2_regs, u32 opcode);
++void gteRTPT_sf1lm0_pgxp_neon(psxCP2Regs *cp2_regs, u32 opcode);
++void gteRTPS_sf1lm0_nf_pgxp_neon(psxCP2Regs *cp2_regs, u32 opcode);
++void gteRTPT_sf1lm0_nf_pgxp_neon(psxCP2Regs *cp2_regs, u32 opcode);
+ 
+ // decomposed ops, nonstd calling convention
+ void gteMVMVA_part_neon(psxCP2Regs *cp2_regs, u32 opcode);
+diff --git a/libpcsxcore/new_dynarec/assem_arm.c b/libpcsxcore/new_dynarec/assem_arm.c
+index 67196027..eaeedcb0 100644
+--- a/libpcsxcore/new_dynarec/assem_arm.c
++++ b/libpcsxcore/new_dynarec/assem_arm.c
+@@ -28,6 +28,8 @@
+ #include "pcnt.h"
+ #include "arm_features.h"
+ 
++extern int pcsx_pgxp_enabled;
++
+ #ifdef TC_WRITE_OFFSET
+ #error "not implemented"
+ #endif
+@@ -2072,18 +2074,24 @@ static void c2op_assemble(struct compile_state *st, int i, const struct regstat
+       case GTEOP_RTPS:
+         if (shift && !lm) {
+ #if defined(__ARM_NEON__)
+-          handler = need_flags ? gteRTPS_sf1lm0_neon : gteRTPS_sf1lm0_nf_neon;
++          handler = pcsx_pgxp_enabled
++            ? (need_flags ? gteRTPS_sf1lm0_pgxp_neon : gteRTPS_sf1lm0_nf_pgxp_neon)
++            : (need_flags ? gteRTPS_sf1lm0_neon : gteRTPS_sf1lm0_nf_neon);
+ #elif defined(HAVE_ARMV5)
+-          handler = need_flags ? gteRTPS_sf1lm0_arm : gteRTPS_sf1lm0_nf_arm;
++          if (!pcsx_pgxp_enabled)
++            handler = need_flags ? gteRTPS_sf1lm0_arm : gteRTPS_sf1lm0_nf_arm;
+ #endif
+         }
+         goto do_handler;
+       case GTEOP_RTPT:
+         if (shift && !lm) {
+ #if defined(__ARM_NEON__)
+-          handler = need_flags ? gteRTPT_sf1lm0_neon : gteRTPT_sf1lm0_nf_neon;
++          handler = pcsx_pgxp_enabled
++            ? (need_flags ? gteRTPT_sf1lm0_pgxp_neon : gteRTPT_sf1lm0_nf_pgxp_neon)
++            : (need_flags ? gteRTPT_sf1lm0_neon : gteRTPT_sf1lm0_nf_neon);
+ #elif defined(HAVE_ARMV5)
+-          handler = need_flags ? gteRTPT_sf1lm0_arm : gteRTPT_sf1lm0_nf_arm;
++          if (!pcsx_pgxp_enabled)
++            handler = need_flags ? gteRTPT_sf1lm0_arm : gteRTPT_sf1lm0_nf_arm;
+ #endif
+         }
+         goto do_handler;
+diff --git a/plugins/gpu-gles/gpuDraw.c b/plugins/gpu-gles/gpuDraw.c
+index 3f5b41b2..d33892fb 100644
+--- a/plugins/gpu-gles/gpuDraw.c
++++ b/plugins/gpu-gles/gpuDraw.c
+@@ -851,8 +851,14 @@ static inline BOOL offset_neon(unsigned corners)
+  int32x4_t y = vaddq_s32(vmovl_s16(vget_high_s16(xy)), vdupq_n_s32(PSXDisplay.CumulOffset.y));
+  float32x4_t fx = vcvtq_f32_s32(x), fy = vcvtq_f32_s32(y);
+  for (unsigned i = 0; i < corners; ++i) {
+-  vertex[i].x = fx[i];
+-  vertex[i].y = fy[i];
++  float sx = fx[i], sy = fy[i];
++  if (pcsx_pgxp_cur_valid) {
++   uint8_t f = pcsx_pgxp_cur_frac[i];
++   sx += (float)(f & 15u) * 0.0625f;
++   sy += (float)(f >> 4) * 0.0625f;
++  }
++  vertex[i].x = sx;
++  vertex[i].y = sy;
+  }
+  return FALSE;
+ }
+@@ -884,6 +890,15 @@ BOOL offset3(void)
+  vertex[0].y=ly0+PSXDisplay.CumulOffset.y;
+  vertex[1].y=ly1+PSXDisplay.CumulOffset.y;
+  vertex[2].y=ly2+PSXDisplay.CumulOffset.y;
++#ifdef PCSX_LEGACY_GLES
++ if (pcsx_pgxp_cur_valid) {
++  for (int i = 0; i < 3; ++i) {
++   uint8_t f = pcsx_pgxp_cur_frac[i];
++   vertex[i].x += (float)(f & 15u) * 0.0625f;
++   vertex[i].y += (float)(f >> 4) * 0.0625f;
++  }
++ }
++#endif
+ 
+  return FALSE;
+ }
+@@ -920,6 +935,15 @@ BOOL offset4(void)
+  vertex[1].y=ly1+PSXDisplay.CumulOffset.y;
+  vertex[2].y=ly2+PSXDisplay.CumulOffset.y;
+  vertex[3].y=ly3+PSXDisplay.CumulOffset.y;
++#ifdef PCSX_LEGACY_GLES
++ if (pcsx_pgxp_cur_valid) {
++  for (int i = 0; i < 4; ++i) {
++   uint8_t f = pcsx_pgxp_cur_frac[i];
++   vertex[i].x += (float)(f & 15u) * 0.0625f;
++   vertex[i].y += (float)(f >> 4) * 0.0625f;
++  }
++ }
++#endif
+ 
+  return FALSE;
+ }
+diff --git a/plugins/gpu-gles/gpulib_if.c b/plugins/gpu-gles/gpulib_if.c
+index 57faa6a3..29a2e284 100644
+--- a/plugins/gpu-gles/gpulib_if.c
++++ b/plugins/gpu-gles/gpulib_if.c
+@@ -17,6 +17,23 @@
+  ***************************************************************************/
+ 
+ #include "gpuStdafx.h"
++#ifdef PCSX_LEGACY_GLES
++#include "pcsx-pgxp.h"
++struct pcsx_pgxp_table *pcsx_gpu_pgxp = NULL;
++static const uint8_t *pcsx_pgxp_async_fracs = NULL;
++static uint8_t pcsx_pgxp_cur_frac[4];
++static int pcsx_pgxp_cur_valid = 0;
++
++void PCSXSetPgxpTable(void *table)
++{
++ pcsx_gpu_pgxp = (struct pcsx_pgxp_table *)table;
++}
++
++void pcsx_pgxp_set_async_fracs(const uint8_t *fracs)
++{
++ pcsx_pgxp_async_fracs = fracs;
++}
++#endif
+ #include "gpuDraw.c"
+ #include "gpuTexture.c"
+ #include "gpuPrim.c"
+@@ -639,8 +656,29 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
+ 
+ #ifdef PCSX_LEGACY_GLES
+     pcsx_scene_gp0(cmd);
++#endif
++#ifdef PCSX_LEGACY_GLES
++    pcsx_pgxp_cur_valid = 0;
++    if (pcsx_gpu_pgxp) {
++      if (pcsx_pgxp_async_fracs) {
++        const uint8_t *af = pcsx_pgxp_async_fracs + (list - list_start);
++        if (af[0] && cmd >= 0x20u && cmd <= 0x3fu) {
++          unsigned nv = 3u + ((cmd >> 3) & 1u);
++          unsigned stride = 1u + ((cmd >> 2) & 1u) + ((cmd >> 4) & 1u);
++          for (unsigned k = 0; k < nv; ++k)
++            pcsx_pgxp_cur_frac[k] = af[1u + k * stride];
++          pcsx_pgxp_cur_valid = 1;
++        }
++      } else if (cmd >= 0x20u && cmd <= 0x3fu) {
++        pcsx_pgxp_cur_valid = pcsx_pgxp_fill_cmd(pcsx_gpu_pgxp, list, cmd,
++                                                 pcsx_pgxp_cur_frac, 0);
++      }
++    }
+ #endif
+     primTableJ[cmd]((void *)list);
++#ifdef PCSX_LEGACY_GLES
++    pcsx_pgxp_cur_valid = 0;
++#endif
+ 
+     switch(cmd)
+     {
+@@ -840,6 +878,11 @@ long GPUclose(void)
+   return 0;
+ #ifdef PCSX_LEGACY_GLES
+  gpu_async_stop(&gpu);
++ if (pcsx_gpu_pgxp && getenv("PCSX_PROFILE")) {
++  double rate = pcsx_gpu_pgxp->lookups ? 100.0 * (double)pcsx_gpu_pgxp->hits / (double)pcsx_gpu_pgxp->lookups : 0.0;
++  fprintf(stderr, "PCSX_PGXP stores=%u lookups=%u hits=%u hit_rate=%.1f%%\n",
++          pcsx_gpu_pgxp->stores, pcsx_gpu_pgxp->lookups, pcsx_gpu_pgxp->hits, rate);
++ }
+ #endif
+  is_opened = 0;
+ 
+diff --git a/plugins/gpulib/gpu.c b/plugins/gpulib/gpu.c
+index c05453e3..365616fa 100644
+--- a/plugins/gpulib/gpu.c
++++ b/plugins/gpulib/gpu.c
+@@ -1234,6 +1234,10 @@ static void GPUupdateLace(void)
+     gpu.state.fb_dirty_display_area = 0;
+     gpu.state.blanked = 0;
+   }
++#ifdef GPULIB_PLUGIN
++  if (pcsx_gpu_pgxp)
++    pcsx_pgxp_next_frame(pcsx_gpu_pgxp);
++#endif
+ }
+ 
+ void GPUvBlank(int is_vblank, int lcf)
+diff --git a/plugins/gpulib/gpu_async.c b/plugins/gpulib/gpu_async.c
+index 9581fa23..33d0339b 100644
+--- a/plugins/gpulib/gpu_async.c
++++ b/plugins/gpulib/gpu_async.c
+@@ -43,6 +43,9 @@
+ #define FAKECMD_BREAK         0xdcu
+ #ifdef GPULIB_PLUGIN
+ #define FAKECMD_GP1_EXT       0xdbu
++#include "pcsx-pgxp.h"
++extern struct pcsx_pgxp_table *pcsx_gpu_pgxp;
++void pcsx_pgxp_set_async_fracs(const uint8_t *fracs);
+ #endif
+ 
+ #if defined(__aarch64__) || defined(HAVE_ARMV7)
+@@ -82,6 +85,9 @@ struct psx_gpu_async
+   scond_t *cond_add;
+   uint32_t ex_regs[8]; // state at render time, native endian
+   uint32_t cmd_buffer[AGPU_BUF_LEN];
++#ifdef GPULIB_PLUGIN
++  uint8_t pgxp_frac[AGPU_BUF_LEN];
++#endif
+   uint32_t pos_area;
+   struct pos_drawarea draw_areas[AGPU_AREAS_CNT];
+   struct {
+@@ -198,6 +204,12 @@ static int do_add(struct psx_gpu_async *agpu, const void *list, int list_words)
+ {
+   uint32_t pos_added = agpu->pos_added;
+   int ret = do_add_pos(agpu, list, list_words, &pos_added);
++#ifdef GPULIB_PLUGIN
++  if (ret && pcsx_gpu_pgxp) {
++    uint32_t wpos = (pos_added - (uint32_t)ret) & AGPU_BUF_MASK;
++    memset(&agpu->pgxp_frac[wpos], 0, (size_t)ret);
++  }
++#endif
+   BARRIER();
+   WRPOS(agpu->pos_added, pos_added);
+   return ret;
+@@ -416,6 +428,12 @@ int gpu_async_do_cmd_list(struct psx_gpu *gpu, const uint32_t *list_data, int li
+     if (dst_can_add) {
+       if (!skip) {
+         int added = dst_can_add = do_add_pos(agpu, list, len, &pos_added);
++#ifdef GPULIB_PLUGIN
++        if (added && pcsx_gpu_pgxp && cmd >= 0x20 && cmd <= 0x3f) {
++          uint32_t wpos = (pos_added - (uint32_t)added) & AGPU_BUF_MASK;
++          pcsx_pgxp_fill_cmd(pcsx_gpu_pgxp, list, (uint32_t)cmd, &agpu->pgxp_frac[wpos], 1);
++        }
++#endif
+         pos_handled += added;
+       }
+       else
+@@ -552,8 +570,14 @@ static STRHEAD_RET_TYPE gpu_async_thread(void *unused)
+     }
+ 
+     len = min(len, AGPU_BUF_LEN - pos);
++#ifdef GPULIB_PLUGIN
++    pcsx_pgxp_set_async_fracs(&agpu->pgxp_frac[pos]);
++#endif
+     done = renderer_do_cmd_list(agpu->cmd_buffer + pos, len, agpu->ex_regs,
+              &cycles_dummy, &cycles_dummy, &cmd);
++#ifdef GPULIB_PLUGIN
++    pcsx_pgxp_set_async_fracs(NULL);
++#endif
+     renderer_dirty |= done;
+     if (done != len) {
+       const void *list = agpu->cmd_buffer + pos + done;

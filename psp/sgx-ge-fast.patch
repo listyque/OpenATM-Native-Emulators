@@ -1,0 +1,249 @@
+--- a/Common/Profiler/OpenATMGEProfile.h
++++ b/Common/Profiler/OpenATMGEProfile.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "Common/Profiler/OpenATMCpuProfile.h"
++#include <cstdlib>
+ 
+ #if defined(__LIBRETRO__) && defined(__linux__)
+ struct OpenATMGEOpcode {
+@@ -20,6 +21,49 @@
+ };
+ 
+ inline thread_local OpenATMGEProfile *openATMGE = nullptr;
++
++inline bool OpenATMGEFast() {
++#if defined(USING_GLES2)
++	static const bool enabled = std::getenv("OPENATM_PSP_GE_FAST") != nullptr;
++	return enabled;
++#else
++	return false;
++#endif
++}
++
++struct OpenATMGEFastStats {
++	unsigned emptyFlushes, emptyDecodes, untagged;
++};
++
++struct OpenATMGEHandlerStats {
++	uint64_t ns;
++	unsigned count, samples;
++};
++
++inline OpenATMGEFastStats openATMGEFastStats{};
++inline OpenATMGEHandlerStats openATMPrimitiveStats{}, openATMTransferStats{};
++inline thread_local bool openATMGECompareFrame = false;
++
++class OpenATMGEHandlerTimer {
++public:
++	explicit OpenATMGEHandlerTimer(OpenATMGEHandlerStats &stats) {
++		if (openATMGECompareFrame) {
++			const unsigned call = stats.count++;
++			if ((call & 63) == (((call >> 6) * 2654435761u) >> 26)) {
++				++stats.samples;
++				stats_ = &stats;
++				begin_ = OpenATMThreadCpuNs();
++			}
++		}
++	}
++	~OpenATMGEHandlerTimer() {
++		if (stats_)
++			stats_->ns += OpenATMThreadCpuNs() - begin_;
++	}
++private:
++	OpenATMGEHandlerStats *stats_ = nullptr;
++	uint64_t begin_;
++};
+ 
+ // Charge sampled commands only for exclusive GE CPU time. Nested draw, texture and vertex scopes
+ // keep ownership of their own time. Debugger and inner interpreter work is assigned to its dispatcher.
+@@ -81,11 +125,17 @@
+ 
+ #define OPENATM_GE_COMMAND(op, changed, exec, flush) OpenATMGECommand openATMGECommand(op, changed, exec, flush)
+ #define OPENATM_GE_SCOPE(name) OpenATMGERegion openATMGERegion(OpenATMGEWork::name)
++#define OPENATM_GE_HANDLER(name) OpenATMGEHandlerTimer openATMGEHandlerTimer(openATM##name##Stats)
++#define OPENATM_GE_FAST() OpenATMGEFast()
++#define OPENATM_GE_SKIP(field) do { if (openATMCPUFrame) ++openATMGEFastStats.field; } while (false)
+ #define OPENATM_GE_REGION(name, body) do { OpenATMGERegion openATMGERegion(OpenATMGEWork::name); body; } while (false)
+ #define OPENATM_GE_COUNT(field) do { if (openATMGE) ++openATMGE->field; } while (false)
+ #else
+ #define OPENATM_GE_COMMAND(op, changed, exec, flush)
+ #define OPENATM_GE_SCOPE(name)
++#define OPENATM_GE_HANDLER(name)
++#define OPENATM_GE_FAST() false
++#define OPENATM_GE_SKIP(field)
+ #define OPENATM_GE_REGION(name, body) body
+ #define OPENATM_GE_COUNT(field)
+ #endif
+--- a/GPU/GPUCommonHW.cpp
++++ b/GPU/GPUCommonHW.cpp
+@@ -845,6 +845,7 @@
+ 	}
+ 
+ 	const CommandInfo *cmdInfo = cmdInfo_;
++	const bool fast = OPENATM_GE_FAST();
+ 	int dc = downcount;
+ 	for (; dc > 0; --dc) {
+ 		// We know that display list PCs have the upper nibble == 0 - no need to mask the pointer
+@@ -864,7 +865,11 @@
+ 		} else {
+ 			uint64_t flags = info.flags;
+ 			if (flags & FLAG_FLUSHBEFOREONCHANGE) {
+-				drawEngineCommon_->Flush();
++				if (fast && drawEngineCommon_->GetNumDrawCalls() == 0) {
++					OPENATM_GE_SKIP(emptyFlushes);
++				} else {
++					drawEngineCommon_->Flush();
++				}
+ 			}
+ 			gstate.cmdmem[cmd] = op;
+ 			if (flags & (FLAG_EXECUTE | FLAG_EXECUTEONCHANGE)) {
+@@ -914,6 +919,7 @@
+ }
+ 
+ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
++	OPENATM_GE_HANDLER(Primitive);
+ 	// This drives all drawing. All other state we just buffer up, then we apply it only
+ 	// when it's time to draw. As most PSP games set state redundantly ALL THE TIME, this is a huge optimization.
+ 
+@@ -1465,6 +1471,7 @@
+ }
+ 
+ void GPUCommonHW::Execute_BlockTransferStart(u32 op, u32 diff) {
++	OPENATM_GE_HANDLER(Transfer);
+ 	drawEngineCommon_->FlushQueuedDepth();
+ 	Flush();
+ 
+--- a/GPU/Common/DrawEngineCommon.cpp
++++ b/GPU/Common/DrawEngineCommon.cpp
+@@ -788,8 +788,12 @@
+ }
+ 
+ void DrawEngineCommon::DecodeVerts(const VertexDecoder *dec, u8 *dest) {
++	const int numDrawVerts = numDrawVerts_;
++	if (OPENATM_GE_FAST() && decodeVertsCounter_ >= numDrawVerts) {
++		OPENATM_GE_SKIP(emptyDecodes);
++		return;
++	}
+ 	OPENATM_CPU_SCOPE(Vertices);
+-	const int numDrawVerts = numDrawVerts_;
+ 	if (!numDrawVerts) {
+ 		return;
+ 	}
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -1,4 +1,4 @@
+-#include "Common/Profiler/OpenATMCpuProfile.h"
++#include "Common/Profiler/OpenATMGEProfile.h"
+ #include "ppsspp_config.h"
+ 
+ #include <algorithm>  // std::remove
+@@ -17,6 +17,7 @@
+ #include "GPU/GPUCommon.h"
+ #include "GPU/GPUState.h"
+ #include "Core/Config.h"
++#include "Core/Debugger/Breakpoints.h"
+ #include "Core/Core.h"
+ #include "Core/CoreTiming.h"
+ #include "Core/Debugger/MemBlockInfo.h"
+@@ -40,6 +41,10 @@
+ bool __KernelIsDispatchEnabled();
+ 
+ void GPUCommon::Flush() {
++	if (OPENATM_GE_FAST() && drawEngineCommon_->GetNumDrawCalls() == 0) {
++		OPENATM_GE_SKIP(emptyFlushes);
++		return;
++	}
+ 	drawEngineCommon_->Flush();
+ }
+ 
+@@ -1746,6 +1751,11 @@
+ 
+ 	// Tell the framebuffer manager to take action if possible. If it does the entire thing, let's just return.
+ 	if (!framebufferManager_ || !framebufferManager_->NotifyBlockTransferBefore(dstBasePtr, dstStride, dstX, dstY, srcBasePtr, srcStride, srcX, srcY, width, height, bpp, skipDrawReason)) {
++		// Transfer tags track debugger provenance. Keep them when detailed tracing or memory checks are enabled.
++		const bool trackMemory = !OPENATM_GE_FAST() || MemBlockInfoDetailed() ||
++			g_Config.bRemoteDebuggerOnStartup || g_breakpoints.HasMemChecks();
++		if (!trackMemory)
++			OPENATM_GE_SKIP(untagged);
+ 		// Do the copy! (Hm, if we detect a drawn video frame (see below) then we could maybe skip this?)
+ 		// Can use GetPointerUnchecked because we checked the addresses above. We could also avoid them
+ 		// entirely by walking a couple of pointers...
+@@ -1760,15 +1770,15 @@
+ 			u8 *dstp = Memory::GetPointerWrite(dstLineStartAddr);
+ 			memcpy(dstp, srcp, bytesToCopy);
+ 
+-			if (MemBlockInfoDetailed(bytesToCopy)) {
++			if (trackMemory && MemBlockInfoDetailed(bytesToCopy)) {
+ 				NotifyMemInfoCopy(dst, src, bytesToCopy, "GPUBlockTransfer/");
+ 			}
+ 		} else if ((srcDstOverlap || srcWraps || dstWraps) && (srcValid || srcWraps) && (dstValid || dstWraps)) {
+ 			// This path means we have either src/dst overlap, OR one or both of src and dst wrap.
+ 			// This should be uncommon so it's the slowest path.
+ 			u32 bytesToCopy = width * bpp;
+-			bool notifyDetail = MemBlockInfoDetailed(srcWraps || dstWraps ? 64 : bytesToCopy);
+-			bool notifyAll = !notifyDetail && MemBlockInfoDetailed(srcSize, dstSize);
++			bool notifyDetail = trackMemory && MemBlockInfoDetailed(srcWraps || dstWraps ? 64 : bytesToCopy);
++			bool notifyAll = trackMemory && !notifyDetail && MemBlockInfoDetailed(srcSize, dstSize);
+ 			if (notifyDetail || notifyAll) {
+ 				tagSize = FormatMemWriteTagAt(tag, sizeof(tag), "GPUBlockTransfer/", src, srcSize);
+ 			}
+@@ -1868,8 +1878,8 @@
+ 			}
+ 		} else if (srcValid && dstValid) {
+ 			u32 bytesToCopy = width * bpp;
+-			bool notifyDetail = MemBlockInfoDetailed(bytesToCopy);
+-			bool notifyAll = !notifyDetail && MemBlockInfoDetailed(srcSize, dstSize);
++			bool notifyDetail = trackMemory && MemBlockInfoDetailed(bytesToCopy);
++			bool notifyAll = trackMemory && !notifyDetail && MemBlockInfoDetailed(srcSize, dstSize);
+ 			if (notifyDetail || notifyAll) {
+ 				tagSize = FormatMemWriteTagAt(tag, sizeof(tag), "GPUBlockTransfer/", src, srcSize);
+ 			}
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -1390,6 +1390,21 @@
+    static OpenATMGEProfile geProfile;
+ 
+    static void LogGEProfile() {
++      if (openATMPrimitiveStats.count || openATMTransferStats.count) {
++         const auto &p = openATMPrimitiveStats;
++         const auto &t = openATMTransferStats;
++         log_cb(RETRO_LOG_INFO,
++            "PSP_GE_RUNTIME prim_count=%u prim_samples=%u prim_cpu_ns=%llu transfer_count=%u transfer_samples=%u transfer_cpu_ns=%llu\n",
++            p.count, p.samples, (unsigned long long)p.ns, t.count, t.samples, (unsigned long long)t.ns);
++         openATMPrimitiveStats = {};
++         openATMTransferStats = {};
++      }
++      if (OpenATMGEFast()) {
++         const auto &s = openATMGEFastStats;
++         log_cb(RETRO_LOG_INFO, "PSP_GE_OPT empty_flushes=%u empty_decodes=%u untagged=%u\n",
++            s.emptyFlushes, s.emptyDecodes, s.untagged);
++         openATMGEFastStats = {};
++      }
+       if (!geProfile.frames)
+          return;
+       log_cb(RETRO_LOG_INFO,
+@@ -1436,12 +1451,14 @@
+       static const char *profile = std::getenv("OPENATM_PSP_CPU_PROFILE");
+       static const bool detailed = profile && std::strcmp(profile, "wait") != 0;
+       static const bool geTrace = detailed && std::getenv("OPENATM_PSP_GE_PROFILE");
++      static const bool compare = profile && !detailed && std::getenv("OPENATM_PSP_FRAME_VERIFY");
+       if (profile && producerSampleCount < sizeof(producerSamples) / sizeof(*producerSamples)) {
+          openATMCPUFrame = &producerSamples[producerSampleCount++];
+          *openATMCPUFrame = {};
+          openATMCPUFrame->detailed = detailed;
+          openATMCPUFrame->begin = time_now_raw();
+          openATMCPUFrame->cpuBegin = openATMCPUFrame->cpuLast = OpenATMThreadCpuNs();
++         openATMGECompareFrame = compare && producerSampleCount >= 33 && producerSampleCount <= 240;
+          if (geTrace && producerSampleCount >= 33 && producerSampleCount <= 240) {
+             openATMGE = &geProfile;
+             ++geProfile.frames;
+@@ -1504,6 +1521,7 @@
+          sample.times[static_cast<unsigned>(OpenATMCPU::Frame)] += cpu - sample.cpuLast;
+          openATMCPUFrame = nullptr;
+          openATMGE = nullptr;
++         openATMGECompareFrame = false;
+       }
+ #endif
+    }

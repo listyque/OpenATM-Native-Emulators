@@ -1,0 +1,88 @@
+--- a/userspace/xgbretro.c
++++ b/userspace/xgbretro.c
+@@ -30,4 +30,5 @@
+ #include "pcsx-pcm-queue.h"
+ #include "pcsx-stretch.h"
++#include "pcm-pump.h"
+ #include "pcsx-frame-clock.h"
+ #include "pcsx-stage-profile.h"
+@@ -263,4 +264,5 @@
+ 
+ /* Direct ALSA S32_LE stereo output (HDMI pcmC1D0p when HDMI active, else speaker/earphone pcmC0D0p) */
++static struct pcm_pump pump = PCM_PUMP_INIT;
+ static bool stretch_audio;
+ static int16_t tick_pcm[2 * 3072];
+@@ -376,7 +378,6 @@
+ }
+ 
+-static void alsa_flush_queue(void)
+-{
+-    uint64_t start = timing_active ? pcsx_time_us() : 0;
++static void alsa_drain(void)
++{
+     ssize_t status = pcsx_pcm_drain(&pcm_queue, alsa_submit_queued, NULL);
+     if (status == -EAGAIN) {
+@@ -391,4 +392,10 @@
+         }
+     }
++}
++
++static void alsa_flush_queue(void)
++{
++    uint64_t start = timing_active ? pcsx_time_us() : 0;
++    alsa_drain();
+     if (start) timing_pcm_us += pcsx_time_us() - start;
+ }
+@@ -397,7 +404,11 @@
+ {
+     if (paced_audio) {
++        if (pump.active) pthread_mutex_lock(&pump.lock);
+         if (frames > PCSX_PCM_QUEUE_FRAMES - pcm_queue.pending) alsa_flush_queue();
+         dropped_audio += frames - pcsx_pcm_enqueue(&pcm_queue, data, frames);
+-        alsa_flush_queue();
++        if (pump.active) {
++            pthread_cond_signal(&pump.ready);
++            pthread_mutex_unlock(&pump.lock);
++        } else alsa_flush_queue();
+         return;
+     }
+@@ -442,8 +453,9 @@
+     if (!tick_samples) return;
+     uint64_t start = timing_active ? pcsx_time_us() : 0;
++    if (pump.active) pthread_mutex_lock(&pump.lock);
+     snd_pcm_sframes_t delay = 0;
+     if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_DELAY, &delay) == 0 && delay >= 0) {
+         unsigned ready = delay + pcm_queue.pending + tick_samples;
+-        unsigned target = hw_buf_frames >= 8192 ? hw_buf_frames * 3 / 4 : hw_buf_frames + hw_rate / 80;
++        unsigned target = hw_buf_frames >= 8192 ? hw_buf_frames * 3 / 4 : hw_buf_frames + (pump.active ? hw_rate / 24 : hw_rate / 80);
+         if (ready < target && audio_submitted >= hw_buf_frames / 2) {
+             unsigned need = (target - ready) * 3 / 4;
+@@ -454,4 +466,5 @@
+         }
+     } else ++delay_errors;
++    if (pump.active) pthread_mutex_unlock(&pump.lock);
+     alsa_output_s16(tick_pcm, tick_samples);
+     tick_samples = 0;
+@@ -1745,4 +1758,6 @@
+     if (!test_frames) alsa_open((unsigned)(av.timing.sample_rate > 0 ? av.timing.sample_rate : 44100));
+ 
++    if (stretch_audio && pcm_fd >= 0 && getenv("PCSX_PCM_PUMP"))
++        pcm_pump_start(&pump, &pcm_queue, alsa_drain);
+     long frame_ns = (long)(1000000000.0 / fps);
+     struct timespec next_ts;
+@@ -1762,5 +1777,5 @@
+         }
+         uint64_t audio_start = timing_active ? pcsx_time_us() : 0;
+-        if (paced_audio && pcm_queue.pending) alsa_flush_queue();
++        if (paced_audio && !pump.active && pcm_queue.pending) alsa_flush_queue();
+         if (audio_buf_cb && pcm_fd >= 0 && hw_buf_frames > 0) {
+             snd_pcm_sframes_t del = 0;
+@@ -1859,4 +1874,8 @@
+     }
+     timing_active = false;
++    if (pump.active) {
++        pcm_pump_stop(&pump);
++        fprintf(stderr, "PCSX_PCM_PUMP retries=%u\n", pump.retries);
++    }
+     if (profile)
+         fprintf(stderr, "PCSX_PROFILE ticks=%u core_wall_us=%llu headless_video=%u colored=%u changes=%u\n",

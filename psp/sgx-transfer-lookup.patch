@@ -1,0 +1,159 @@
+--- a/Common/Profiler/OpenATMGEProfile.h
++++ b/Common/Profiler/OpenATMGEProfile.h
+@@ -32,7 +32,7 @@
+ }
+ 
+ struct OpenATMGEFastStats {
+-	unsigned emptyFlushes, emptyDecodes, untagged;
++	unsigned emptyFlushes, emptyDecodes, untagged, transferMatches;
+ };
+ 
+ struct OpenATMGEHandlerStats {
+--- a/GPU/Common/FramebufferManagerCommon.h
++++ b/GPU/Common/FramebufferManagerCommon.h
+@@ -270,6 +270,11 @@
+ 	int x_pixels() const {
+ 		return x_bytes / BufferFormatBytesPerPixel(vfb->fb_format);
+ 	}
++};
++
++struct BlockTransferLookup {
++	BlockTransferRect dst{};
++	bool searched = false;
+ };
+ 
+ namespace Draw {
+@@ -353,11 +358,11 @@
+ 	// In that case we hardly need to actually copy the bytes in VRAM, they will be wrong anyway (unless
+ 	// read framebuffers is on, in which case this should always return false).
+ 	// If this returns false, a memory copy will happen and NotifyBlockTransferAfter will be called.
+-	bool NotifyBlockTransferBefore(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int w, int h, int bpp, u32 skipDrawReason);
++	bool NotifyBlockTransferBefore(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int w, int h, int bpp, u32 skipDrawReason, BlockTransferLookup *lookup);
+ 
+ 	// This gets called after the memory copy, in case NotifyBlockTransferBefore returned false.
+ 	// Otherwise it doesn't get called.
+-	void NotifyBlockTransferAfter(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int w, int h, int bpp, u32 skipDrawReason);
++	void NotifyBlockTransferAfter(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int w, int h, int bpp, u32 skipDrawReason, const BlockTransferLookup *lookup);
+ 
+ 	bool BindFramebufferAsColorTexture(int stage, VirtualFramebuffer *framebuffer, int flags, int layer);
+ 	void ReadFramebufferToMemory(VirtualFramebuffer *vfb, int x, int y, int w, int h, RasterChannel channel, Draw::ReadbackMode mode);
+--- a/GPU/Common/FramebufferManagerCommon.cpp
++++ b/GPU/Common/FramebufferManagerCommon.cpp
+@@ -15,6 +15,7 @@
+ // Official git repository and contact information can be found at
+ // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
+ 
++#include "Common/Profiler/OpenATMGEProfile.h"
+ #include <algorithm>
+ #include <sstream>
+ #include <cmath>
+@@ -2594,7 +2595,7 @@
+ 	}
+ }
+ 
+-bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int width, int height, int bpp, u32 skipDrawReason) {
++bool FramebufferManagerCommon::NotifyBlockTransferBefore(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int width, int height, int bpp, u32 skipDrawReason, BlockTransferLookup *lookup) {
+ 	if (!useBufferedRendering_) {
+ 		return false;
+ 	}
+@@ -2794,7 +2795,11 @@
+ 		}
+ 
+ 		// Here we should just draw the pixels into the buffer. Return false to copy the memory first.
+-		// NotifyBlockTransferAfter will take care of the rest.
++		// The memory copy and texture invalidation leave the matched framebuffers intact.
++		if (lookup) {
++			lookup->dst = dstRect;
++			lookup->searched = true;
++		}
+ 		return false;
+ 	} else if (srcBuffer) {
+ 		if (width == 48 && height == 48 && srcY == 224 && srcX == 432 && PSP_CoreParameter().compat.flags().TacticsOgreEliminateDebugReadback) {
+@@ -2822,6 +2827,8 @@
+ 		}
+ 		return false;  // Let the bit copy happen
+ 	} else {
++		if (lookup)
++			lookup->searched = true;  // No source or destination framebuffer matched.
+ 		return false;
+ 	}
+ }
+@@ -2834,7 +2841,7 @@
+ 	}
+ }
+ 
+-void FramebufferManagerCommon::NotifyBlockTransferAfter(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int width, int height, int bpp, u32 skipDrawReason) {
++void FramebufferManagerCommon::NotifyBlockTransferAfter(u32 dstBasePtr, int dstStride, int dstX, int dstY, u32 srcBasePtr, int srcStride, int srcX, int srcY, int width, int height, int bpp, u32 skipDrawReason, const BlockTransferLookup *lookup) {
+ 	// If it's a block transfer direct to the screen, and we're not using buffers, draw immediately.
+ 	// We may still do a partial block draw below if this doesn't pass.
+ 	if (!useBufferedRendering_ && dstStride >= 480 && width >= 480 && height == 272) {
+@@ -2851,14 +2858,17 @@
+ 	}
+ 
+ 	if (MayIntersectFramebufferColor(srcBasePtr) || MayIntersectFramebufferColor(dstBasePtr)) {
+-		// TODO: Figure out how we can avoid repeating the search here.
+-
+ 		BlockTransferRect dstRect{};
+-		BlockTransferRect srcRect{};
+-
+-		// These modify the X/Y/W/H parameters depending on the memory offset of the base pointers from the actual buffers.
+-		bool srcBuffer = FindTransferFramebuffer(srcBasePtr, srcStride, srcX, srcY, width, height, bpp, false, &srcRect);
+-		bool dstBuffer = FindTransferFramebuffer(dstBasePtr, dstStride, dstX, dstY, width, height, bpp, true, &dstRect);
++		bool srcBuffer = false, dstBuffer = false;
++		if (lookup && lookup->searched) {
++			dstRect = lookup->dst;
++			dstBuffer = dstRect.vfb != nullptr;
++			OPENATM_GE_SKIP(transferMatches);
++		} else {
++			BlockTransferRect srcRect{};
++			srcBuffer = FindTransferFramebuffer(srcBasePtr, srcStride, srcX, srcY, width, height, bpp, false, &srcRect);
++			dstBuffer = FindTransferFramebuffer(dstBasePtr, dstStride, dstX, dstY, width, height, bpp, true, &dstRect);
++		}
+ 
+ 		// A few games use this INSTEAD of actually drawing the video image to the screen, they just blast it to
+ 		// the backbuffer. Detect this and have the framebuffermanager draw the pixels.
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -1749,8 +1749,10 @@
+ 	char tag[128];
+ 	size_t tagSize = 0;
+ 
++	BlockTransferLookup lookup;
++	BlockTransferLookup *cached = OPENATM_GE_FAST() ? &lookup : nullptr;
+ 	// Tell the framebuffer manager to take action if possible. If it does the entire thing, let's just return.
+-	if (!framebufferManager_ || !framebufferManager_->NotifyBlockTransferBefore(dstBasePtr, dstStride, dstX, dstY, srcBasePtr, srcStride, srcX, srcY, width, height, bpp, skipDrawReason)) {
++	if (!framebufferManager_ || !framebufferManager_->NotifyBlockTransferBefore(dstBasePtr, dstStride, dstX, dstY, srcBasePtr, srcStride, srcX, srcY, width, height, bpp, skipDrawReason, cached)) {
+ 		// Transfer tags track debugger provenance. Keep them when detailed tracing or memory checks are enabled.
+ 		const bool trackMemory = !OPENATM_GE_FAST() || MemBlockInfoDetailed() ||
+ 			g_Config.bRemoteDebuggerOnStartup || g_breakpoints.HasMemChecks();
+@@ -1912,7 +1914,7 @@
+ 		if (framebufferManager_) {
+ 			// Fixes Gran Turismo's funky text issue, since it overwrites the current texture.
+ 			textureCache_->Invalidate(dstBasePtr + (dstY * dstStride + dstX) * bpp, height * dstStride * bpp, GPU_INVALIDATE_HINT);
+-			framebufferManager_->NotifyBlockTransferAfter(dstBasePtr, dstStride, dstX, dstY, srcBasePtr, srcStride, srcX, srcY, width, height, bpp, skipDrawReason);
++			framebufferManager_->NotifyBlockTransferAfter(dstBasePtr, dstStride, dstX, dstY, srcBasePtr, srcStride, srcX, srcY, width, height, bpp, skipDrawReason, cached);
+ 		}
+ 	}
+ 
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -1255,6 +1255,8 @@
+       libretro_supports_bitmasks = true;
+ 
+    g_Config.Load("", "");
++   if (std::getenv("OPENATM_PSP_TEXTURE_DUMP"))
++      g_Config.bSaveNewTextures = true;
+    g_Config.iInternalResolution = 0;
+ 
+    // Log levels must be set after g_Config.Load
+@@ -1401,8 +1403,8 @@
+       }
+       if (OpenATMGEFast()) {
+          const auto &s = openATMGEFastStats;
+-         log_cb(RETRO_LOG_INFO, "PSP_GE_OPT empty_flushes=%u empty_decodes=%u untagged=%u\n",
+-            s.emptyFlushes, s.emptyDecodes, s.untagged);
++         log_cb(RETRO_LOG_INFO, "PSP_GE_OPT empty_flushes=%u empty_decodes=%u untagged=%u transfer_matches=%u\n",
++            s.emptyFlushes, s.emptyDecodes, s.untagged, s.transferMatches);
+          openATMGEFastStats = {};
+       }
+       if (!geProfile.frames)

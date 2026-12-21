@@ -1,0 +1,214 @@
+--- a/drivers/sgx540/wsegl-fbdev.c
++++ b/drivers/sgx540/wsegl-fbdev.c
+@@ -2,6 +2,7 @@
+ #include "drveglplatform.h"
+ #include "wsegl.h"
+ #include "wsegl-stream.h"
++#include "pcsx-lcd-pages.h"
+ #include <openatm-lcd.h>
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -27,10 +28,12 @@
+ 	size_t length;
+ 	unsigned width, height, stride, front, back;
+ 	unsigned pending, pending_write;
+-	unsigned last_write[3];
++	unsigned last_write[PCSX_LCD_MAX_PAGES];
+ 	int async, pending_valid, preserve_back;
+-	int lcd_queued, flip_pending, flip_result, flip_stop, flip_pixel_exact;
+-	unsigned flip_row, flip_write;
++	int lcd_queued, flip_result, flip_stop;
++	struct pcsx_lcd_pages lcd;
++	unsigned flip_depth;
++	uint64_t queue_wait_us, queue_blocked, flips;
+ 	pthread_t flip_worker;
+ 	pthread_mutex_t flip_lock;
+ 	pthread_cond_t flip_ready;
+@@ -38,7 +41,7 @@
+ 	PVRSRV_DEV_DATA dev;
+ 	IMG_HANDLE mem_context;
+ 	PVRSRV_CLIENT_MEM_INFO *mem;
+-	PVRSRV_CLIENT_MEM_INFO *pages[3];
++	PVRSRV_CLIENT_MEM_INFO *pages[PCSX_LCD_MAX_PAGES];
+ } FbWindow;
+ 
+ static _Thread_local FbWindow *current_window;
+@@ -116,23 +119,22 @@
+ 	const int profile = w->async && getenv("OG_SGX_PROFILE");
+ 	pthread_mutex_lock(&w->flip_lock);
+ 	for (;;) {
+-		while (!w->flip_pending && !w->flip_stop)
++		while (!w->lcd.count && !w->flip_stop)
+ 			pthread_cond_wait(&w->flip_ready, &w->flip_lock);
+ 		if (w->flip_stop)
+ 			break;
+-		unsigned row = w->flip_row;
+-		unsigned write = w->flip_write;
+-		int pixel_exact = w->flip_pixel_exact;
++		const struct pcsx_lcd_flip flip = w->lcd.pending[w->lcd.head];
++		unsigned row = flip.page * w->initial.yres;
+ 		pthread_mutex_unlock(&w->flip_lock);
+ 		uint64_t start = profile ? now() : 0;
+-		int ready = !w->async || wait_write(w, row, write);
++		int ready = !w->async || wait_write(w, row, flip.write);
+ 		uint64_t checked = profile ? now() : 0;
+ 		int result;
+-		if (ready) result = pan_page(w, row, pixel_exact);
++		if (ready) result = pan_page(w, row, flip.pixel_exact);
+ 		else { errno = ETIMEDOUT; result = -1; }
+ 		for (unsigned retry = 0; result && errno == EBUSY && retry < 80; retry++) {
+ 			nanosleep(&(const struct timespec){0, 500000}, NULL);
+-			result = pan_page(w, row, pixel_exact);
++			result = pan_page(w, row, flip.pixel_exact);
+ 		}
+ 		if (result)
+ 			fprintf(stderr, "WSEGL fbdev: LCD page %u flip failed: %s\n", row / w->initial.yres, strerror(errno));
+@@ -148,7 +150,11 @@
+ 		}
+ 		pthread_mutex_lock(&w->flip_lock);
+ 		w->flip_result = result;
+-		w->flip_pending = 0;
++		if (result) w->lcd.count = 0;
++		else {
++			pcsx_lcd_latched(&w->lcd);
++			++w->flips;
++		}
+ 		pthread_cond_broadcast(&w->flip_ready);
+ 	}
+ 	pthread_mutex_unlock(&w->flip_lock);
+@@ -174,33 +180,38 @@
+ // Requires flip_lock. A page is released only after the blocking pan returns.
+ static void wait_lcd_flip(FbWindow *w)
+ {
+-	while (w->flip_pending)
++	while (w->lcd.count)
+ 		pthread_cond_wait(&w->flip_ready, &w->flip_lock);
+ }
+ 
+ static int queue_lcd_flip(FbWindow *w)
+ {
+ 	pthread_mutex_lock(&w->flip_lock);
+-	wait_lcd_flip(w);
++	uint64_t start = 0;
++	if (w->lcd.count >= w->flip_depth) start = now();
++	while (w->lcd.count >= w->flip_depth)
++		pthread_cond_wait(&w->flip_ready, &w->flip_lock);
++	if (start) {
++		++w->queue_blocked;
++		w->queue_wait_us += (now() - start) / 1000;
++	}
+ 	int result = w->flip_result;
++	const unsigned page = w->back / w->initial.yres;
++	struct pcsx_lcd_flip flip = { page, 0, w->pixel_exact };
+ 	if (!result && w->async) {
+-		unsigned page = w->back / w->initial.yres;
+ 		PVRSRV_SYNC_DATA *sync = w->pages[page]->psClientSyncInfo->psSyncData;
+ 		unsigned write = __atomic_load_n(&sync->ui32WriteOpsPending, __ATOMIC_ACQUIRE);
+ 		if (write == w->last_write[page]) {
+ 			fprintf(stderr, "WSEGL fbdev: LCD page %u has no new SGX write fence\n", page);
+ 			result = -1;
+ 		} else {
+-			w->last_write[page] = w->flip_write = write;
++			w->last_write[page] = flip.write = write;
+ 		}
+ 	}
+ 	if (!result) {
+-		unsigned next = 3 * w->initial.yres - w->front - w->back;
+-		w->flip_row = w->back;
+-		w->flip_pixel_exact = w->pixel_exact;
+-		w->flip_pending = 1;
++		unsigned next = pcsx_lcd_submit(&w->lcd, flip);
+ 		w->front = w->back;
+-		w->back = next;
++		w->back = next * w->initial.yres;
+ 		pthread_cond_signal(&w->flip_ready);
+ 	}
+ 	pthread_mutex_unlock(&w->flip_lock);
+@@ -232,6 +243,10 @@
+ 		pthread_cond_signal(&w->flip_ready);
+ 		pthread_mutex_unlock(&w->flip_lock);
+ 		pthread_join(w->flip_worker, NULL);
++		if (getenv("OG_SGX_PROFILE"))
++			fprintf(stderr, "PCSX_LCD_FIFO pages=%u depth=%u flips=%llu blocked=%llu queue_wait_us=%llu\n",
++				w->lcd.pages, w->flip_depth, (unsigned long long)w->flips, (unsigned long long)w->queue_blocked,
++				(unsigned long long)w->queue_wait_us);
+ 		pthread_cond_destroy(&w->flip_ready);
+ 		pthread_mutex_destroy(&w->flip_lock);
+ 	}
+@@ -244,7 +259,7 @@
+ 		if (w->fd >= 0) PVRSRVUnwrapExtMemory(&w->dev, w->mem);
+ 		else PVRSRVFreeDeviceMem(&w->dev, w->mem);
+ 	}
+-	for (unsigned i=0;i<3;i++)
++	for (unsigned i=0;i<PCSX_LCD_MAX_PAGES;i++)
+ 		if (w->pages[i]) PVRSRVUnwrapExtMemory(&w->dev,w->pages[i]);
+ 	if (w->mem_context) PVRSRVDestroyDeviceMemContext(&w->dev, w->mem_context);
+ 	if (w->connection) PVRSRVDisconnect(w->connection);
+@@ -280,7 +295,8 @@
+ 		}
+ 		if (w->async) {
+ 			size_t page=(size_t)w->initial.yres*w->stride;
+-			for (unsigned j=0;j<3;j++) {
++			const unsigned count = w->lcd.pages ? w->lcd.pages : 3;
++			for (unsigned j=0;j<count;j++) {
+ 				error=PVRSRVWrapExtMemory(&w->dev,w->mem_context,page,0,IMG_FALSE,NULL,
+ 					(char *)w->pixels+j*page,PVRSRV_MEM_READ|PVRSRV_MEM_WRITE,&w->pages[j]);
+ 				if (error!=PVRSRV_OK) return error;
+@@ -313,8 +329,8 @@
+ 		struct fb_fix_screeninfo f;
+ 		struct fb_var_screeninfo v;
+ 		if (fd >= 0 && !ioctl(fd, FBIOGET_FSCREENINFO, &f) && !ioctl(fd, FBIOGET_VSCREENINFO, &v) &&
+-		    v.yres && v.yres_virtual == 3 * v.yres && v.bits_per_pixel == 16 &&
+-		    f.smem_len >= 3 * (size_t)v.yres * f.line_length)
++		    v.yres && (v.yres_virtual == 3 * v.yres || v.yres_virtual == 4 * v.yres) &&
++		    v.bits_per_pixel == 16 && f.smem_len >= (size_t)v.yres_virtual * f.line_length)
+ 			async_lcd_display = 1;
+ 		if (fd >= 0) close(fd);
+ 	}
+@@ -424,15 +440,21 @@
+ 	w->length = (size_t)(w->front > w->back ? w->front : w->back) * w->stride +
+ 		    (size_t)v->yres * w->stride;
+ 	if (w->async || w->de) w->length=3*(size_t)v->yres*w->stride;
+-	if (index == 1 && v->yres_virtual == 3 * v->yres && f.smem_len >= 3 * (size_t)v->yres * w->stride) {
+-		lcd_pages = 3;
+-		w->length = 3 * (size_t)v->yres * w->stride;
++	if (index == 1 && (v->yres_virtual == 3 * v->yres || (async_lcd_display && v->yres_virtual == 4 * v->yres)) &&
++	    f.smem_len >= (size_t)v->yres_virtual * w->stride) {
++		lcd_pages = v->yres_virtual / v->yres;
++		w->length = (size_t)v->yres_virtual * w->stride;
+ 	}
+ 	if (async_lcd_display) {
+-		if (lcd_pages != 3 || w->front >= 3 * v->yres) goto fail;
++		if (lcd_pages < 3 || w->front >= lcd_pages * v->yres) goto fail;
+ 		w->async = 1;
+ 	}
+ import:
++	if (lcd_pages >= 3) {
++		w->lcd.pages = lcd_pages;
++		w->lcd.latched = w->front / w->initial.yres;
++		w->flip_depth = getenv("PCSX_LCD_SERIAL") ? 1 : pcsx_lcd_flip_limit(&w->lcd);
++	}
+ 	w->pixels = mmap(NULL, w->length, PROT_READ | PROT_WRITE, MAP_SHARED, w->fd, 0);
+ 	if (w->pixels == MAP_FAILED) goto fail;
+ 	int error = map_pixels(w);
+@@ -441,10 +463,10 @@
+ 		goto fail;
+ 	}
+ 	if (w->de) fprintf(stderr, "WSEGL fbdev: three HDMI pages with display latch\n");
+-	if (lcd_pages == 3) w->lcd_queued = start_lcd_flip_worker(w);
++	if (lcd_pages >= 3) w->lcd_queued = start_lcd_flip_worker(w);
+ 	if (async_lcd_display && !w->lcd_queued) goto fail;
+ 	if (async_lcd_display) fprintf(stderr, "WSEGL fbdev: LCD per-page SGX write fences enabled\n");
+-	if (w->lcd_queued) fprintf(stderr, "WSEGL fbdev: three LCD pages with queued vblank flips\n");
++	if (w->lcd_queued) fprintf(stderr, "WSEGL fbdev: %d LCD pages with queued vblank flips\n", lcd_pages);
+ 	else if (w->lcd_scaled) fprintf(stderr, "WSEGL fbdev: two full-resolution LCD pages via DE\n");
+ 	*rotation = WSEGL_ROTATE_0;
+ 	*drawable = w;
+@@ -592,6 +614,7 @@
+ 	if (w->front != w->initial.yoffset) {
+ 		w->back = w->front;
+ 		w->front = w->initial.yoffset;
++		if (w->lcd_queued) w->lcd.latched = w->front / w->initial.yres;
+ 	}
+ 	if (!wait_hdmi_latch(w)) return WSEGL_BAD_DRAWABLE;
+ 	return WSEGL_SUCCESS;

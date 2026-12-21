@@ -1,0 +1,382 @@
+--- a/libretro/libretro_memory.h
++++ b/libretro/libretro_memory.h
+@@ -10,7 +10,6 @@
+    uint8_t mempack[4][0x8000];
+    uint8_t sram[0x8000];
+    uint8_t flashram[0x20000];
+-   uint8_t disk[0x0435B0C0];
+ } save_memory_data;
+ 
+ extern save_memory_data saved_memory;
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -2,6 +2,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <math.h>
++#include <time.h>
+ 
+ #include <libretro.h>
+ #include <streams/file_stream.h>
+@@ -177,13 +178,6 @@
+ char* retro_transferpak_rom_path = NULL;
+ char* retro_transferpak_ram_path = NULL;
+ 
+-/* fork 64DD: a fresh disk image is an empty (zeroed) buffer; the IPL writes
+- * its own structure on first use. next has no format_disk, so define it here. */
+-uint8_t* g_dd_disk;
+-void format_disk(uint8_t* disk)
+-{
+-   if (disk) memset(disk, 0, 0x0435B0C0);
+-}
+ uint32_t IgnoreTLBExceptions = 0;
+ 
+ /* Implemented in mupen64plus-core/src/plugin/audio_libretro/
+@@ -1112,80 +1106,7 @@
+    }
+    if (disk_data != NULL && disk_size != 0)
+    {
+-      /* 64DD Disk loading */
+-
+-      loaded = true;
+-      if (!environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) || !dir)
+-         goto load_fail;
+-
+-      /* connect saved_memory.disk to disk */
+-      g_dd_disk = saved_memory.disk;
+-
+-      /* The current core reads the DD disk and IPL by *filename*
+-       * (open_disk() for MD5/settings and load_dd_disk() for the drive both
+-       * fall back to retro_dd_path_img; load_dd_rom() reads the IPL from the
+-       * system dir).  The old buffer-based M64CMD_DISK_OPEN/M64CMD_DDROM_OPEN
+-       * commands this block used to call are a stale API the core no longer
+-       * implements, so DISK_OPEN(buffer) was rejected and 64DD never loaded.
+-       * Stage the disk image to a file and point the loader at it. */
+-      {
+-         char disk_tmp_path[512];
+-         RFILE* df;
+-
+-         dd_staged_name(disk_tmp_path, sizeof(disk_tmp_path), dir, slash,
+-                        disk_data, disk_size);
+-         df = filestream_open(disk_tmp_path, RETRO_VFS_FILE_ACCESS_WRITE, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+-         if (df == NULL)
+-         {
+-            if (log_cb)
+-               log_cb(RETRO_LOG_ERROR, "mupen64plus: couldn't stage DD disk image\n");
+-            goto load_fail;
+-         }
+-         if (filestream_write(df, disk_data, disk_size) != (int64_t)disk_size)
+-         {
+-            if (log_cb)
+-               log_cb(RETRO_LOG_ERROR, "mupen64plus: short write staging DD disk image\n");
+-            filestream_close(df);
+-            goto load_fail;
+-         }
+-         filestream_close(df);
+-
+-         if (retro_dd_path_img)
+-            free(retro_dd_path_img);
+-         retro_dd_path_img = strdup(disk_tmp_path);
+-
+-         /* IPL: load_dd_rom() prefers retro_dd_path_rom when set */
+-         if (retro_dd_path_rom)
+-            free(retro_dd_path_rom);
+-         {
+-            char ipl_path[512];
+-            snprintf(ipl_path, sizeof(ipl_path), "%s%c64DD_IPL.bin", dir, slash);
+-            retro_dd_path_rom = strdup(ipl_path);
+-         }
+-      }
+-
+-      free(disk_data);
+-      disk_data = NULL;
+-
+-      if (log_cb)
+-         log_cb(RETRO_LOG_INFO, "EmuThread: M64CMD_DISK_OPEN\n");
+-
+-      if(CoreDoCommand(M64CMD_DISK_OPEN, 0, NULL))
+-      {
+-         if (log_cb)
+-            log_cb(RETRO_LOG_ERROR, "mupen64plus: Failed to load DISK\n");
+-         goto load_fail;
+-      }
+-
+-      if (log_cb)
+-         log_cb(RETRO_LOG_INFO, "EmuThread: M64CMD_ROM_GET_HEADER\n");
+-
+-      if(CoreDoCommand(M64CMD_ROM_GET_HEADER, sizeof(ROM_HEADER), &ROM_HEADER))
+-      {
+-         if (log_cb)
+-            log_cb(RETRO_LOG_ERROR, "mupen64plus; Failed to query ROM header information\n");
+-         goto load_fail;
+-      }
++      goto load_fail; /* Cartridge-only build. */
+    }
+    return loaded;
+ 
+@@ -2064,7 +1985,7 @@
+    params.context_reset         = context_reset;
+    params.context_destroy       = context_destroy;
+    params.environ_cb            = environ_cb;
+-   params.stencil               = false;
++   params.stencil               = true; /* Request packed 24-bit depth on SGX. */
+ #if !defined(HAVE_OPENGLES)
+    if (core)
+    {
+@@ -3921,7 +3842,6 @@
+                        DEFAULT_MEMPAK_VERSION);
+       }
+    }
+-   format_disk(saved_memory.disk);
+ }
+ 
+ /* Reads the content at 'path' into one malloc'd buffer: a zip or 7z is
+@@ -4206,8 +4126,8 @@
+       }
+       else
+       {
+-         disk_data = rom;
+-         disk_size = (uint32_t)rom_size;
++         free(rom);
++         return false;
+       }
+    }
+ 
+@@ -4294,7 +4214,8 @@
+     mupencorestop = 1;
+     first_time = 1;
+ 
+-    EmuThreadStep();
++    /* A headless content probe has no GL context and never ran the CPU. */
++    if (emu_initialized) EmuThreadStep();
+ 
+     /* The run loop has stopped (mupencorestop above; r4300_execute torn
+      * down).  Mark the emulator stopped so the core lets us release the
+@@ -4383,7 +4304,9 @@
+    if (gfx_plugin == GFX_GLIDEN64)
+       glsm_draw_target(0, 0);
+    else
+-      glsm_draw_target(screen_width, screen_height);
++      /* OpenATM keeps one depth-backed FBO for the lifetime of the core.
++       * Render there directly, skipping two full ES2 texture copies. */
++      glsm_draw_target(0, 0);
+    glsm_ctl(GLSM_CTL_STATE_BIND, NULL);
+ #endif
+ }
+@@ -4592,6 +4515,27 @@
+       }
+    }
+ 
++   if (getenv("N64_BENCH_WARMUP"))
++   {
++      static unsigned tick, fresh;
++      fresh += frame_latched;
++      if (++tick % 60 == 0) {
++         struct timespec ts;
++         uint32_t *cp0 = r4300_cp0_regs(&g_dev.r4300.cp0);
++         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
++         fprintf(stderr, "ATM tick=%u fresh=%u pc=%08x epc=%08x status=%08x cause=%08x vi=%08x cpo=%u thread_ms=%llu\n",
++            tick, fresh, *r4300_pc(&g_dev.r4300), cp0[14], cp0[12], cp0[13],
++            g_dev.vi.regs[1], g_dev.r4300.cp0.count_per_op,
++            (unsigned long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
++         extern unsigned long long atm_gfx_ns, atm_audio_ns;
++         extern unsigned atm_draws, atm_vertices, atm_uploads, atm_texels;
++         fprintf(stderr, "ATM work gfx_ms=%llu audio_ms=%llu draws=%u vertices=%u uploads=%u texels=%u\n",
++                 atm_gfx_ns/1000000, atm_audio_ns/1000000, atm_draws, atm_vertices, atm_uploads, atm_texels);
++         atm_gfx_ns = atm_audio_ns = 0;
++         atm_draws = atm_vertices = atm_uploads = atm_texels = 0;
++         fresh = 0;
++      }
++   }
+    emu_step_render();
+ 
+    /* Hand over the audio the DAC clocked out during this frame, then
+@@ -4641,13 +4585,7 @@
+       return RDRAM_MAX_SIZE;
+ 
+    case RETRO_MEMORY_SAVE_RAM:
+-      if (type != RETRO_MEMORY_SAVE_RAM)
+-            return 0;
+-
+-      if (g_dd_disk)
+-            return sizeof(saved_memory);
+-
+-      return sizeof(saved_memory)-sizeof(saved_memory.disk);
++      return sizeof(saved_memory);
+    }
+ 
+    return 0;
+--- a/mupen64plus-video-angrylion/parallel_al.h
++++ b/mupen64plus-video-angrylion/parallel_al.h
+@@ -6,7 +6,7 @@
+ 
+ #include <stdint.h>
+ 
+-#define PARALLEL_MAX_WORKERS 64u
++#define PARALLEL_MAX_WORKERS 4u
+ 
+ void parallel_alinit(uint32_t num);
+ 
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -138,9 +138,7 @@
+ #ifdef HAVE_PARALLEL
+             { "parallel", "ParaLLEl" },
+ #endif
+-            { "angrylion", "Angrylion" },
+ #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+-            { "gliden64", "GLideN64" },
+             { "glide64", "Glide64" },
+             { "gln64", "glN64" },
+             { "rice", "Rice" },
+@@ -150,7 +148,7 @@
+ #ifdef HAVE_PARALLEL
+         "parallel"
+ #elif defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+-        "gliden64"
++        "rice"
+ #else
+         "angrylion"
+ #endif
+--- a/mupen64plus-video-rice/src/RiceConfig.c
++++ b/mupen64plus-video-rice/src/RiceConfig.c
+@@ -304,6 +304,7 @@
+     else if (string_starts_with_case_insensitive((const char*)g_curRomInfo.szGameName, "Fighting Force"))
+     {
+         options.enableHackForGames = HACK_REVERSE_XY_COOR;
++        currentRomOptions.screenUpdateSetting = SCREEN_UPDATE_AT_VI_UPDATE_AND_DRAWN;
+     }
+     else if (string_starts_with_case_insensitive((const char*)g_curRomInfo.szGameName, "GOLDENEYE"))
+     {
+--- a/mupen64plus-core/src/device/r4300/new_dynarec/new_dynarec.c
++++ b/mupen64plus-core/src/device/r4300/new_dynarec/new_dynarec.c
+@@ -8150,6 +8150,25 @@
+     }
+     else {
+       intptr_t taken=0,nottaken=0,nottaken1=0;
++#if NEW_DYNAREC == NEW_DYNAREC_ARM
++      /* Fighting Force USA: the game clears a RAM flag then polls it
++       * until its interrupt handler writes it. Keep the actual load,
++       * branch and delay slot. On zero advance only to the next event,
++       * where the standard cycle stub services DMA and interrupts. */
++      if (start + i*4 == 0x80024e9c && i > 0 && only32 && s1l >= 0 &&
++          source[i-1] == 0x8c629d10 && source[i] == 0x1040fffe &&
++          source[i+1] == 0 && !memcmp(ROM_HEADER.Name, "Fighting Force", 14)) {
++        intptr_t ready;
++        emit_test(s1l,s1l);
++        ready=(intptr_t)out;
++        emit_jne(0);
++        emit_test(cc,cc);
++        emit_cmovs_imm(0,cc);
++        set_jump_target(ready,(intptr_t)out);
++        if (getenv("N64_BENCH_WARMUP"))
++          fprintf(stderr, "ATM translated wait at 80024e98\n");
++      }
++#endif
+       do_cc(i,branch_regs[i].regmap,&adj,-1,0,invert);
+       if(adj&&!invert) emit_addimm(cc,CLOCK_DIVIDER*(ccadj[i]+2-adj),cc);
+       if(!only32)
+--- a/mupen64plus-core/src/device/rcp/rsp/rsp_core.c
++++ b/mupen64plus-core/src/device/rcp/rsp/rsp_core.c
+@@ -25,6 +25,14 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include "rsp_core.h"
++#include <time.h>
++unsigned long long atm_gfx_ns, atm_audio_ns;
++static unsigned long long atm_now(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
++    return (unsigned long long)ts.tv_sec * 1000000000 + ts.tv_nsec;
++}
+ 
+ #include <string.h>
+ 
+@@ -464,7 +472,9 @@
+ #if defined(PROFILE)
+         timed_section_start(TIMED_SECTION_GFX);
+ #endif
++        unsigned long long begin = getenv("N64_BENCH_WARMUP") ? atm_now() : 0;
+         rsp.doRspCycles(0xffffffff);
++        if (begin) atm_gfx_ns += atm_now() - begin;
+ #if defined(PROFILE)
+         timed_section_end(TIMED_SECTION_GFX);
+ #endif
+@@ -517,7 +527,9 @@
+ #if defined(PROFILE)
+         timed_section_start(TIMED_SECTION_AUDIO);
+ #endif
++        unsigned long long begin = getenv("N64_BENCH_WARMUP") ? atm_now() : 0;
+         rsp_audio.doRspCycles(0xffffffff);
++        if (begin) atm_audio_ns += atm_now() - begin;
+ #if defined(PROFILE)
+         timed_section_end(TIMED_SECTION_AUDIO);
+ #endif
+--- a/libretro/glsm/glsm.c
++++ b/libretro/glsm/glsm.c
+@@ -438,6 +438,7 @@
+ #endif
+ }
+ 
++unsigned atm_draws, atm_vertices, atm_uploads, atm_texels;
+ void rglTexSubImage2D(
+       GLenum target,
+   	GLint level,
+@@ -449,6 +450,7 @@
+   	GLenum type,
+   	const GLvoid * pixels)
+ {
++   ++atm_uploads; atm_texels += width*height;
+    glTexSubImage2D(target, level, xoffset, yoffset,
+          width, height, format, type, pixels);
+ }
+@@ -1020,6 +1022,7 @@
+ void rglDrawArrays(GLenum mode, GLint first, GLsizei count)
+ {
+    bindFBO(GL_FRAMEBUFFER);
++   ++atm_draws; atm_vertices += count;
+    glDrawArrays(mode, first, count);
+ }
+ 
+@@ -1032,6 +1035,7 @@
+                            const GLvoid * indices)
+ {
+    bindFBO(GL_FRAMEBUFFER);
++   ++atm_draws; atm_vertices += count;
+    glDrawElements(mode, count, type, indices);
+ }
+ 
+@@ -2669,6 +2673,7 @@
+                     GLint border, GLenum format, GLenum type,
+                     const GLvoid *pixels )
+ {
++   if (pixels) { ++atm_uploads; atm_texels += width*height; }
+    glTexImage2D(target, level, internalFormat, width, height, border, format, type, pixels);
+ }
+ 
+--- a/mupen64plus-video-rice/src/RiceCombiner.c
++++ b/mupen64plus-video-rice/src/RiceCombiner.c
+@@ -74,10 +74,10 @@
+ "#define lowp                                               \n"
+ "#define mediump                                            \n"
+ #endif
+-"attribute mediump vec4 aPosition;                          \n"
++"attribute highp vec4 aPosition;                          \n"
+ "attribute lowp vec4    aColor;                             \n"
+-"attribute lowp vec2    aTexCoord0;                         \n"
+-"attribute lowp vec2    aTexCoord1;                         \n"
++"attribute mediump vec2 aTexCoord0;                         \n"
++"attribute mediump vec2 aTexCoord1;                         \n"
+ "attribute lowp vec2    aAtlasTransform;                    \n"
+ "attribute mediump float aFogCoord;                         \n"
+ "                                                           \n"
+@@ -111,7 +111,7 @@
+ #endif
+ "uniform sampler2D uTex0;                                   \n"
+ "uniform float AlphaRef;                                    \n"
+-"varying lowp vec2 vTexCoord0;                              \n"
++"varying mediump vec2 vTexCoord0;                              \n"
+ "void main()                                                \n"
+ "{                                                          \n"
+ "   gl_FragColor = texture2D(uTex0,vTexCoord0).bgra;        \n"

@@ -1,0 +1,199 @@
+--- a/GPU/Common/TextureCacheCommon.h
++++ b/GPU/Common/TextureCacheCommon.h
+@@ -346,6 +346,7 @@
+ 	// This updates nextTexture_ / nextFramebufferTexture_, which is then used by ApplyTexture.
+ 	// TODO: Return stuff directly instead of keeping state.
+ 	TexCacheEntry *SetTexture();
++	const VirtualFramebuffer *PendingFramebufferTexture() const { return nextFramebufferTexture_; }
+ 
+ 	void SetShaderManager(ShaderManagerCommon *sm) {
+ 		shaderManager_ = sm;
+--- a/GPU/GLES/DrawEngineGLES.cpp
++++ b/GPU/GLES/DrawEngineGLES.cpp
+@@ -16,8 +16,13 @@
+ // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
+ 
+ #include <algorithm>
++#include <array>
++#include <atomic>
++#include <set>
+ 
+ #include "Common/LogReporting.h"
++#include "Core/ELF/ParamSFO.h"
++#include "Core/System.h"
+ 
+ #include "Common/GPU/OpenGL/GLDebugLog.h"
+ #include "Common/Profiler/Profiler.h"
+@@ -252,6 +257,25 @@
+ 	u32 textureFunction{};
+ };
+ 
++// The libretro frontend writes these options and the GE submission thread reads them.
++static std::atomic<unsigned> openATMEffectMask;
++static unsigned openATMDropped[3]{};
++
++void OpenATMSetEffects(unsigned mask) {
++	openATMEffectMask.store(mask, std::memory_order_relaxed);
++}
++
++void OpenATMReportEffects() {
++	INFO_LOG(Log::G3D, "OPENATM_EFFECTS bloom=%u transparency=%u shadows=%u",
++		openATMDropped[0], openATMDropped[1], openATMDropped[2]);
++	std::fill(std::begin(openATMDropped), std::end(openATMDropped), 0);
++}
++
++static bool OpenATMIsSpartaAtlas(const VirtualFramebuffer *framebuffer) {
++	return framebuffer && framebuffer->fb_address == 0x04162000 &&
++		framebuffer->bufferWidth == 864 && framebuffer->bufferHeight == 272;
++}
++
+ void DrawEngineGLES::Flush() {
+ 	if (!numDrawVerts_) {
+ 		return;
+@@ -274,9 +298,74 @@
+ 		return;
+ 	}
+ 
++	const unsigned effects = openATMEffectMask.load(std::memory_order_relaxed);
++	const u32 colorAddress = gstate.getFrameBufRawAddress() | 0x04000000;
++	const bool textured = gstate.isTextureMapEnabled() && !gstate.isModeClear();
++	const bool world = !gstate.isModeThrough() && !gstate.isModeClear();
++	const bool noDepthWrite = !gstate.isDepthWriteEnabled();
++	const bool stencil = gstate.isStencilTestEnabled();
++	const bool alpha = gstate.isAlphaBlendEnabled();
++	const bool fixedBlend = alpha && gstate.getBlendEq() == GE_BLENDMODE_MUL_AND_ADD &&
++		gstate.getBlendFuncA() == GE_SRCBLEND_FIXA && gstate.getBlendFuncB() == GE_DSTBLEND_FIXB;
++	// The atlas also carries sharp content. Keep its clears and unweighted copies.
++	const bool atlasTarget = colorAddress == 0x04162000 || colorAddress == 0x04162400;
++	const bool weightedBlend = fixedBlend && (gstate.getFixA() != 0xFFFFFF || gstate.getFixB() != 0);
++	const bool spartaBloom = (effects & 1) && atlasTarget && weightedBlend && !gstate.isModeClear() &&
++		g_paramSFO.GetDiscID() == "UCES01473";
++	const bool shadowVolume = stencil && noDepthWrite && gstate.isDepthTestEnabled() &&
++		(gstate.getColorMask() & 0xFFFFFF) == 0xFFFFFF &&
++		(gstate.getStencilOpZFail() >= GE_STENCILOP_INCR ||
++		 gstate.getStencilOpZPass() >= GE_STENCILOP_INCR);
++	const bool shadowComposite = stencil && noDepthWrite && alpha &&
++		gstate.getBlendFuncA() == GE_SRCBLEND_FIXA && gstate.getFixA() == 0 &&
++		gstate.getBlendFuncB() == GE_DSTBLEND_FIXB && gstate.getFixB() != 0xFFFFFF;
++	// Ghost of Sparta packs four 64x64 projected masks side by side in its RGB565 target.
++	const bool spartaShadowMap = world && alpha && noDepthWrite && !textured && !stencil &&
++		colorAddress >= 0x04161800 && colorAddress <= 0x04161980 &&
++		(colorAddress - 0x04161800) % 0x80 == 0 && gstate.FrameBufFormat() == GE_FORMAT_565;
++	const bool spartaShadowBlend = gstate.isModeThrough() && textured && noDepthWrite && stencil && fixedBlend &&
++		(colorAddress == 0x04000000 || colorAddress == 0x0408c000) &&
++		gstate.getFixA() == 0x7f7f7f && gstate.getFixB() == 0x808080;
++	const bool shadow = (effects & 4) && !gstate.isModeClear() &&
++		((colorAddress == 0x04000000 && (shadowVolume || shadowComposite)) ||
++		 ((spartaShadowMap || spartaShadowBlend) && g_paramSFO.GetDiscID() == "UCES01473"));
++	const bool perspective = gstate.projMatrix[3] != 0.0f || gstate.projMatrix[7] != 0.0f ||
++		gstate.projMatrix[11] != 0.0f;
++	const bool sceneDepth = gstate.isDepthTestEnabled() && gstate.getDepthTestFunction() != GE_COMP_ALWAYS;
++	const bool translucent = (effects & 2) && world && perspective && sceneDepth && textured &&
++		alpha && noDepthWrite && !stencil;
++
++	static const bool traceEffects = std::getenv("OPENATM_PSP_EFFECT_TRACE") != nullptr;
++	if (traceEffects && noDepthWrite && !gstate.isModeClear() && (stencil || alpha)) {
++		static std::set<std::array<u32, 7>> seen;
++		const std::array<u32, 7> state{{ colorAddress, gstate.blend & 0xFFFF, gstate.getFixA(),
++			gstate.getFixB(), gstate.getColorMask(), stencil ? gstate.stencilop & 0xFFFFFF : 0,
++			(u32)(world | (textured << 1) | (stencil << 2) | (alpha << 3)) }};
++		if (seen.size() < 128 && seen.insert(state).second)
++			INFO_LOG(Log::G3D, "OPENATM_DRAW target=%08x blend=%04x fixA=%06x fixB=%06x mask=%08x stencilOp=%06x flags=%x",
++				state[0], state[1], state[2], state[3], state[4], state[5], state[6]);
++	}
++
++	if (spartaBloom || shadow || translucent) {
++		++openATMDropped[spartaBloom ? 0 : shadow ? 2 : 1];
++		ResetAfterDrawInline();
++		gpuCommon_->NotifyFlush();
++		return;
++	}
++
+ 	bool textureNeedsApply = false;
+ 	if (gstate_c.IsDirty(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS) && !gstate.isModeClear() && gstate.isTextureMapEnabled()) {
+ 		textureCache_->SetTexture();
++		const VirtualFramebuffer *pending = textureCache_->PendingFramebufferTexture();
++		const bool additiveBloom = fixedBlend && gstate.getFixB() == 0xFFFFFF && gstate.getFixA() != 0;
++		const bool bloomTexture = (effects & 1) && additiveBloom && OpenATMIsSpartaAtlas(pending);
++		if (bloomTexture &&
++			g_paramSFO.GetDiscID() == "UCES01473") {
++			++openATMDropped[0];
++			ResetAfterDrawInline();
++			gpuCommon_->NotifyFlush();
++			return;
++		}
+ 		gstate_c.Clean(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS);
+ 		textureNeedsApply = true;
+ 	} else if (gstate.getTextureAddress(0) == (gstate.getFrameBufRawAddress() | 0x04000000)) {
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -489,11 +489,31 @@
+    }
+ }
+ 
++#if defined(USING_GLES2)
++void OpenATMSetEffects(unsigned mask);
++void OpenATMReportEffects();
++#endif
++
+ static void check_variables(CoreParameter &coreParam)
+ {
+    check_dynamic_variables(coreParam);
+ 
+    struct retro_variable var = {0};
++#if defined(USING_GLES2)
++   unsigned openATMDisabledEffects = 0;
++   retro_variable openATMPreset = {"ppsspp_openatm_graphics_quality", nullptr};
++   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &openATMPreset) && openATMPreset.value &&
++       !strcmp(openATMPreset.value, "Low"))
++      openATMDisabledEffects = 7;
++   const char *effectOptions[] = {"ppsspp_openatm_bloom", "ppsspp_openatm_transparency", "ppsspp_openatm_shadows"};
++   for (unsigned i = 0; i < 3; ++i)
++   {
++      retro_variable effect = { effectOptions[i], nullptr };
++      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &effect) && effect.value && !strcmp(effect.value, "disabled"))
++         openATMDisabledEffects |= 1U << i;
++   }
++   OpenATMSetEffects(openATMDisabledEffects);
++#endif
+    std::string sTextureShaderName_prev;
+    int iInternalResolution_prev;
+    int iTexScalingType_prev;
+@@ -1623,6 +1643,9 @@
+ 	if (Libretro::useEmuThread)
+ 		Libretro::EmuThreadStop();
+ 
++#if defined(USING_GLES2)
++	OpenATMReportEffects();
++#endif
+ 	PSP_Shutdown(true);
+ 	g_VFS.Clear();
+ 
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -684,6 +684,25 @@
+       },
+       "16x"
+    },
++#if defined(USING_GLES2)
++   {
++      "ppsspp_openatm_graphics_quality", "OpenATM: Graphics preset", NULL,
++      "Low disables bloom, translucent world layers and shadows. Custom uses their individual settings.", NULL,
++      "video", { {"Custom", NULL}, {"Low", NULL}, {NULL, NULL} }, "Custom"
++   },
++   {
++      "ppsspp_openatm_bloom", "OpenATM: Ghost of Sparta bloom", NULL,
++      "Draws the bloom atlas and composites it over the scene.", NULL, "video", BOOL_OPTIONS, "enabled"
++   },
++   {
++      "ppsspp_openatm_transparency", "OpenATM: Translucent world layers", NULL,
++      "Draws blended world textures without depth writes. HUD and depth-writing cutouts remain active.", NULL, "video", BOOL_OPTIONS, "enabled"
++   },
++   {
++      "ppsspp_openatm_shadows", "OpenATM: Shadows", NULL,
++      "Draws stencil volumes and the projected Ghost of Sparta shadow masks.", NULL, "video", BOOL_OPTIONS, "enabled"
++   },
++#endif
+    {
+       "ppsspp_texture_filtering",
+       "Texture Filtering",

@@ -1,0 +1,164 @@
+--- /dev/null
++++ b/Common/GPU/OpenGL/GLOrderedTriangles.h
+@@ -0,0 +1,25 @@
++#pragma once
++
++#include <cstdint>
++#include <limits>
++
++// Rebase an adjacent triangle list to the first draw's vertex offset in the same VBO.
++// The caller has already checked buffers, layout, state, primitive and instance count.
++inline bool AppendOrderedTriangles(uint32_t firstVertexOffset, uint32_t nextVertexOffset, uint32_t stride,
++	uint32_t firstIndexOffset, uint32_t nextIndexOffset, int firstCount, int nextCount,
++	uint16_t *nextIndices, int nextVertexCount) {
++	if (!nextIndices || !stride || nextVertexOffset < firstVertexOffset || firstCount <= 0 || nextCount <= 0 ||
++		firstCount % 3 || nextCount % 3 || nextVertexCount <= 0 ||
++		firstCount > std::numeric_limits<int>::max() - nextCount ||
++		uint64_t(firstIndexOffset) + uint64_t(firstCount) * sizeof(uint16_t) != nextIndexOffset)
++		return false;
++	const uint32_t offset = nextVertexOffset - firstVertexOffset;
++	const uint32_t base = offset / stride;
++	if (offset % stride || uint64_t(base) + nextVertexCount - 1 > std::numeric_limits<uint16_t>::max())
++		return false;
++	if (base) {
++		for (int i = 0; i < nextCount; ++i)
++			nextIndices[i] += base;
++	}
++	return true;
++}
+--- a/Common/GPU/OpenGL/GLRenderManager.h
++++ b/Common/GPU/OpenGL/GLRenderManager.h
+@@ -1,4 +1,6 @@
+ #pragma once
++
++#include "GLOrderedTriangles.h"
+ 
+ #include <thread>
+ #include <unordered_map>
+@@ -763,6 +765,7 @@
+ 		data.draw.first = first;
+ 		data.draw.count = count;
+ 		data.draw.indexType = 0;
++		data.draw.mergedDraws = 0;
+ 	}
+ 
+ 	// Would really love to have a basevertex parameter, but impossible in unextended GLES, without glDrawElementsBaseVertex, unfortunately.
+@@ -779,6 +782,24 @@
+ 		data.draw.count = count;
+ 		data.draw.indexType = indexType;
+ 		data.draw.instances = instances;
++		data.draw.mergedDraws = 0;
++	}
++
++	bool TryMergeIndexedTriangles(GLRInputLayout *layout, GLRBuffer *vertices, uint32_t vertexOffset,
++		GLRBuffer *indices, uint32_t indexOffset, GLenum mode, int count, uint16_t *indexData, int numVertices) {
++		if (mode != GL_TRIANGLES || curRenderStep_->commands.empty())
++			return false;
++		auto &previous = curRenderStep_->commands[curRenderStep_->commands.size() - 1];
++		if (previous.cmd != GLRRenderCommand::DRAW || previous.draw.mode != GL_TRIANGLES ||
++			previous.draw.indexBuffer != indices || previous.draw.indexType != GL_UNSIGNED_SHORT ||
++			previous.draw.instances != 1 || previous.draw.vertexBuffer != vertices || previous.draw.inputLayout != layout)
++			return false;
++		if (!AppendOrderedTriangles(previous.draw.vertexOffset, vertexOffset, layout->stride,
++			previous.draw.indexOffset, indexOffset, previous.draw.count, count, indexData, numVertices))
++			return false;
++		previous.draw.count += count;
++		++previous.draw.mergedDraws;
++		return true;
+ 	}
+ 
+ 	enum { MAX_INFLIGHT_FRAMES = 3 };
+--- a/Common/GPU/OpenGL/GLQueueRunner.h
++++ b/Common/GPU/OpenGL/GLQueueRunner.h
+@@ -19,7 +19,7 @@
+ };
+ 
+ struct GLSubmissionProfile {
+-	uint64_t passes, draws, triangles, uploads, textureBytes, bufferBytes, copyPixels;
++	uint64_t passes, draws, triangles, uploads, textureBytes, bufferBytes, copyPixels, mergedDraws;
+ 	unsigned layerTick, layerStep;
+ };
+ 
+@@ -123,6 +123,7 @@
+ 			GLint count;
+ 			GLint indexType;
+ 			GLint instances;
++			unsigned mergedDraws;
+ 		} draw;
+ 		struct {
+ 			const char *name;  // if null, use loc
+--- a/Common/GPU/OpenGL/GLQueueRunner.cpp
++++ b/Common/GPU/OpenGL/GLQueueRunner.cpp
+@@ -1271,6 +1271,7 @@
+ 			if (glSubmissionProfile) {
+ 				const auto &draw = c.draw;
+ 				++glSubmissionProfile->draws;
++				glSubmissionProfile->mergedDraws += draw.mergedDraws;
+ 				if (draw.mode == GL_TRIANGLES)
+ 					glSubmissionProfile->triangles += (draw.count / 3) * (draw.indexBuffer ? draw.instances : 1);
+ 				else if ((draw.mode == GL_TRIANGLE_STRIP || draw.mode == GL_TRIANGLE_FAN) && draw.count >= 3)
+--- a/GPU/GLES/DrawEngineGLES.cpp
++++ b/GPU/GLES/DrawEngineGLES.cpp
+@@ -29,6 +29,8 @@
+ #include "GPU/Common/VertexDecoderCommon.h"
+ #include "GPU/Common/SoftwareTransformCommon.h"
+ #include "GPU/GLES/DrawEngineGLES.h"
++
++#include <cstdlib>
+ #include "GPU/GLES/ShaderManagerGLES.h"
+ #include "GPU/GLES/GPU_GLES.h"
+ #include "GPU/GLES/FramebufferManagerGLES.h"
+@@ -277,15 +279,16 @@
+ 		int vertexCount;
+ 		int maxIndex;
+ 		bool useElements;
++		uint16_t *indexData = nullptr;
+ 		DecodeVerts(dec_, decoded_);
+ 		DecodeIndsAndGetData(&prim, &vertexCount, &maxIndex, &useElements, false);
+ 
+ 		if (useElements) {
+ 			uint32_t esz = sizeof(uint16_t) * vertexCount;
+-			void *dest = frameData.pushIndex->Allocate(esz, 2, &indexBuffer, &indexBufferOffset);
++			indexData = (uint16_t *)frameData.pushIndex->Allocate(esz, 2, &indexBuffer, &indexBufferOffset);
+ 			// TODO: When we need to apply an index offset, we can apply it directly when copying the indices here.
+ 			// Of course, minding the maximum value of 65535...
+-			memcpy(dest, decIndex_, esz);
++			memcpy(indexData, decIndex_, esz);
+ 		}
+ 
+ 		bool hasColor = (lastVType_ & GE_VTYPE_COL_MASK) != GE_VTYPE_COL_NONE;
+@@ -306,10 +309,13 @@
+ 		LinkedShader *program = shaderManager_->ApplyFragmentShader(vsid, vshader, pipelineState_, framebufferManager_->UseBufferedRendering());
+ 		GLRInputLayout *inputLayout = SetupDecFmtForDraw(dec_->GetDecVtxFmt());
+ 		if (useElements) {
+-			render_->DrawIndexed(inputLayout,
+-				vertexBuffer, vertexBufferOffset,
+-				indexBuffer, indexBufferOffset,
+-				glprim[prim], vertexCount, GL_UNSIGNED_SHORT);
++			static const bool batch = std::getenv("OPENATM_PSP_BATCH_DRAWS") != nullptr;
++			if (!batch || !gl_extensions.IsGLES || gl_extensions.GLES3 ||
++				!render_->TryMergeIndexedTriangles(inputLayout, vertexBuffer, vertexBufferOffset,
++					indexBuffer, indexBufferOffset, glprim[prim], vertexCount, indexData, maxIndex)) {
++				render_->DrawIndexed(inputLayout, vertexBuffer, vertexBufferOffset,
++					indexBuffer, indexBufferOffset, glprim[prim], vertexCount, GL_UNSIGNED_SHORT);
++			}
+ 		} else {
+ 			render_->Draw(
+ 				inputLayout, vertexBuffer, vertexBufferOffset,
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -1612,12 +1612,12 @@
+       const auto &s = frameSamples[index];
+       log_cb(RETRO_LOG_INFO,
+          "PSP_FRAME tick=%u begin_us=%llu drain_wall_us=%llu drain_cpu_us=%llu present_wall_us=%llu present_cpu_us=%llu presented=%u "
+-         "passes=%llu draws=%llu triangles=%llu uploads=%llu texture_bytes=%llu buffer_bytes=%llu copy_pixels=%llu\n",
++         "passes=%llu draws=%llu triangles=%llu uploads=%llu texture_bytes=%llu buffer_bytes=%llu copy_pixels=%llu merged_draws=%llu\n",
+          s.tick, (unsigned long long)(s.begin / 1000), (unsigned long long)(s.drainWall / 1000),
+          (unsigned long long)(s.drainCpu / 1000), (unsigned long long)(s.presentWall / 1000),
+          (unsigned long long)(s.presentCpu / 1000), (unsigned)s.presented, (unsigned long long)s.gl.passes,
+          (unsigned long long)s.gl.draws, (unsigned long long)s.gl.triangles, (unsigned long long)s.gl.uploads,
+-         (unsigned long long)s.gl.textureBytes, (unsigned long long)s.gl.bufferBytes, (unsigned long long)s.gl.copyPixels);
++         (unsigned long long)s.gl.textureBytes, (unsigned long long)s.gl.bufferBytes, (unsigned long long)s.gl.copyPixels, (unsigned long long)s.gl.mergedDraws);
+    }
+    frameSampleCount = frameTick = 0;
+ 	if (Libretro::useEmuThread)

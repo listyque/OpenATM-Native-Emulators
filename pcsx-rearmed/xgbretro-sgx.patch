@@ -1,0 +1,814 @@
+--- a/userspace/xgbretro.c
++++ b/userspace/xgbretro.c
+@@ -7,6 +7,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
++#include <inttypes.h>
+ #include <linux/fb.h>
+ #include <linux/input.h>
+ #include <poll.h>
+@@ -25,6 +26,10 @@
+ #include <unistd.h>
+ #include "font8x16.h"
+ #include "cyr8x16.h"
++#include "pcsx-sgx.h"
++#include "pcsx-pcm-queue.h"
++#include "pcsx-frame-clock.h"
++#include "pcsx-stage-profile.h"
+ #include "../include/openatm-lcd-client.h"
+ 
+ /* --- Minimal Libretro ABI --- */
+@@ -67,6 +72,28 @@
+ struct retro_system_av_info { struct retro_game_geometry geometry; struct retro_system_timing timing; };
+ struct retro_variable { const char *key, *value; };
+ 
++static struct pcsx_sgx *sgx;
++static unsigned test_frames, video_frames, colored_frames, color_changes;
++static unsigned bench_frames;
++static bool hardware_gpu;
++static uint16_t last_color;
++static uint16_t *test_input;
++static FILE *test_trace, *test_pcm, *frame_timing_file;
++static bool timing_active;
++static uint64_t timing_audio_us, timing_pcm_us, timing_input_us, timing_end;
++static const char *test_snapshot;
++static unsigned test_tick, test_audio_frames;
++static int exit_status = 1;
++static uint64_t core_us;
++static struct pcsx_pcm_queue pcm_queue;
++static uint64_t dropped_audio;
++static uint64_t audio_submitted;
++static unsigned audio_would_block, audio_full_stalls, audio_starts;
++static int audio_stall_state = -1, audio_status_error;
++static unsigned long audio_hw_ptr, audio_appl_ptr, audio_first_hw_ptr;
++static unsigned audio_ptr_samples, audio_ptr_moves;
++static unsigned audio_xruns;
++static int rotation;
+ static int pix_fmt = RETRO_PIXEL_FORMAT_0RGB1555;
+ static int fb_fd = -1;
+ static struct fb_var_screeninfo fb_var;
+@@ -91,7 +118,7 @@
+ static int evfds[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+ static int adc_center[4] = { 515, 515, 515, 515 };
+ static int adc_ready = 0;
+-static volatile int quit_flag = 0;
++static volatile sig_atomic_t quit_flag = 0;
+ static void on_sig(int s) { (void)s; quit_flag = 1; }
+ static volatile int menu_req = 0;
+ static int save_slot = 0;
+@@ -162,11 +189,8 @@
+     set_opt_default("pcsx_rearmed_drc", "enabled");
+     set_opt_default("pcsx_rearmed_gpu_thread_rendering", "async");
+     set_opt_default("pcsx_rearmed_spu_thread", "enabled");
+-    set_opt_default("pcsx_rearmed_spu_interpolation", "off");
+-    set_opt_default("pcsx_rearmed_spu_reverb", "disabled");
+-    set_opt_default("pcsx_rearmed_dithering", "disabled");
+     set_opt_default("pcsx_rearmed_neon_enhancement_enable", "disabled");
+-    set_opt_default("pcsx_rearmed_frameskip_type", "auto");
++    set_opt_default("pcsx_rearmed_frameskip_type", "disabled");
+     set_opt_default("pcsx_rearmed_frameskip_threshold", "33");
+     set_opt_default("pcsx_rearmed_cd_readahead", "8");
+     set_opt_default("pcsx_rearmed_psxclock", "57");
+@@ -214,6 +238,10 @@
+     case RETRO_ENVIRONMENT_GET_VARIABLE: {
+         struct retro_variable *rv = (struct retro_variable *)data;
+         rv->value = NULL;
++        if (rv->key && !strcmp(rv->key, "pcsx_rearmed_rgb32_output")) {
++            rv->value = "disabled";
++            return true;
++        }
+         if (rv->key) {
+             for (int i = 0; i < core_opts_n; i++) {
+                 if (strcmp(core_opts[i].key, rv->key) == 0) {
+@@ -234,8 +262,9 @@
+     if (rate < 8000 || rate > 96000) rate = 44100;
+     core_rate = rate;
+     unsigned req = (rate == 44100 || rate == 48000) ? rate : 48000;
+-    if (hdmi_hw) pcm_fd = open("/dev/snd/pcmC1D0p", O_RDWR);
+-    if (pcm_fd < 0) pcm_fd = open("/dev/snd/pcmC0D0p", O_RDWR);
++    int flags = O_RDWR | (hardware_gpu ? O_NONBLOCK : 0);
++    if (hdmi_hw) pcm_fd = open("/dev/snd/pcmC1D0p", flags);
++    if (pcm_fd < 0) pcm_fd = open("/dev/snd/pcmC0D0p", flags);
+     if (pcm_fd < 0) return;
+ 
+     struct snd_pcm_hw_params p;
+@@ -268,26 +297,98 @@
+     if (!buf) buf = 4096;
+     hw_buf_frames = buf;
+ 
+-    /* Pre-fill 2 periods before starting I2S DMA so minor frame jitter never triggers XRUN */
++    /* Leave a period writable so nonblocking playback need not reach an exactly full ring. */
+     struct snd_pcm_sw_params sw;
+     memset(&sw, 0, sizeof(sw));
+     sw.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
+     sw.period_step = 1;
+     sw.avail_min = per;
+-    sw.start_threshold = (per * 2 <= buf) ? per * 2 : buf;
++    snd_pcm_uframes_t preroll = hardware_gpu ? hw_rate * 120 / 1000 : per * 2;
++    snd_pcm_uframes_t start_limit = hardware_gpu && per < buf ? buf - per : buf;
++    sw.start_threshold = preroll < start_limit ? preroll : start_limit;
+     sw.stop_threshold = buf;
+     snd_pcm_uframes_t boundary = buf;
+     while (boundary <= (snd_pcm_uframes_t)(LONG_MAX / 2)) boundary <<= 1;
+     sw.boundary = boundary;
+-    ioctl(pcm_fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw);
++    if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) < 0 && hardware_gpu)
++        perror("PCSX ALSA buffer parameters");
+ 
+     if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_PREPARE, 0) < 0) {
+         close(pcm_fd); pcm_fd = -1;
+     }
+ }
+ 
++static ssize_t alsa_submit_queued(void *unused, const int32_t *data, size_t frames)
++{
++    (void)unused;
++    struct snd_xferi x = { .buf = (void *)data, .frames = frames, .result = 0 };
++    bool recovered = false;
++    for (;;) {
++        int status = ioctl(pcm_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x);
++        if (status == 0 && x.result >= 0) {
++            audio_submitted += (size_t)x.result;
++            return x.result;
++        }
++        int error = status < 0 ? errno : (int)-x.result;
++        if (error == EINTR && !quit_flag) continue;
++        if (error == EPIPE) {
++            ++audio_xruns;
++            if (!recovered && ioctl(pcm_fd, SNDRV_PCM_IOCTL_PREPARE, 0) == 0) {
++                recovered = true;
++                continue;
++            }
++        }
++        return -error;
++    }
++}
++
++static void alsa_check_full_ring(void)
++{
++    /* The native time32 sync-pointer ioctl is available on the ATM7051 kernel. */
++    struct __snd_pcm_sync_ptr state = {
++        .flags = SNDRV_PCM_SYNC_PTR_APPL | SNDRV_PCM_SYNC_PTR_AVAIL_MIN,
++    };
++    if (ioctl(pcm_fd, __SNDRV_PCM_IOCTL_SYNC_PTR, &state) < 0) {
++        audio_status_error = errno;
++        return;
++    }
++    audio_stall_state = state.s.status.state;
++    if (!audio_ptr_samples++) audio_first_hw_ptr = state.s.status.hw_ptr;
++    else if (audio_hw_ptr != state.s.status.hw_ptr) ++audio_ptr_moves;
++    audio_hw_ptr = state.s.status.hw_ptr;
++    audio_appl_ptr = state.c.control.appl_ptr;
++    if (audio_stall_state == SNDRV_PCM_STATE_PREPARED &&
++        state.c.control.appl_ptr != state.s.status.hw_ptr &&
++        ioctl(pcm_fd, SNDRV_PCM_IOCTL_START, 0) == 0)
++        ++audio_starts;
++}
++
++static void alsa_flush_queue(void)
++{
++    uint64_t start = timing_active ? pcsx_time_us() : 0;
++    ssize_t status = pcsx_pcm_drain(&pcm_queue, alsa_submit_queued, NULL);
++    if (status == -EAGAIN) {
++        ++audio_would_block;
++        if (pcm_queue.pending == PCSX_PCM_QUEUE_FRAMES && (audio_full_stalls++ % 16) == 0)
++            alsa_check_full_ring();
++    } else {
++        audio_full_stalls = 0;
++        if (status < 0 && status != -EINTR) {
++            dropped_audio += pcm_queue.pending;
++            pcm_queue.pending = 0;
++        }
++    }
++    if (start) timing_pcm_us += pcsx_time_us() - start;
++}
++
+ static void alsa_write_s16(const int16_t *data, size_t frames)
+ {
++    if (hardware_gpu) {
++        if (frames > PCSX_PCM_QUEUE_FRAMES - pcm_queue.pending) alsa_flush_queue();
++        dropped_audio += frames - pcsx_pcm_enqueue(&pcm_queue, data, frames);
++        alsa_flush_queue();
++        return;
++    }
+     if (pcm_fd < 0 || !frames) return;
+     int32_t buf[1024 * 2];
+     size_t done = 0;
+@@ -295,11 +396,15 @@
+     while (done < frames) {
+         size_t chunk = frames - done > 1024 ? 1024 : frames - done;
+         /* -8.5 dB headroom (0.375x) prevents ATC2603C DAC/1W speaker clipping on full-scale square waves */
+-        for (size_t i = 0; i < chunk * 2; i++) buf[i] = ((int32_t)data[done * 2 + i] * 3) << 13;
++        for (size_t i = 0; i < chunk * 2; i++) buf[i] = (int32_t)data[done * 2 + i] * 24576;
+         struct snd_xferi x = { .buf = buf, .frames = chunk, .result = 0 };
+         if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x) < 0) {
+-            if (errno == EINTR) continue;
+-            if (errno == EPIPE && retries++ < 3) { ioctl(pcm_fd, SNDRV_PCM_IOCTL_PREPARE, 0); continue; }
++            if (errno == EINTR && !quit_flag) continue;
++            if (errno == EPIPE) {
++                ++audio_xruns;
++                if (retries++ < 3) { ioctl(pcm_fd, SNDRV_PCM_IOCTL_PREPARE, 0); continue; }
++            }
++            dropped_audio += frames - done;
+             break;
+         }
+         retries = 0;
+@@ -307,8 +412,13 @@
+     }
+ }
+ 
+-static size_t audio_batch_cb(const int16_t *data, size_t frames)
+-{
++static size_t audio_batch(const int16_t *data, size_t frames)
++{
++    if (test_trace) test_audio_frames += frames;
++    if (test_pcm && fwrite(data, sizeof(*data) * 2, frames, test_pcm) != frames) {
++        exit_status = 1;
++        quit_flag = 1;
++    }
+     if (pcm_fd < 0 || !frames) return frames;
+     frame_audio_frames += frames;
+     if (hw_rate == core_rate) {
+@@ -337,6 +447,14 @@
+     resamp_prev[0] = data[(frames - 1) * 2];
+     resamp_prev[1] = data[(frames - 1) * 2 + 1];
+     return frames;
++}
++
++static size_t audio_batch_cb(const int16_t *data, size_t frames)
++{
++    uint64_t start = timing_active ? pcsx_time_us() : 0;
++    size_t written = audio_batch(data, frames);
++    if (start) timing_audio_us += pcsx_time_us() - start;
++    return written;
+ }
+ 
+ static void audio_sample_cb(int16_t l, int16_t r)
+@@ -445,7 +563,50 @@
+ /* Blit core frame: zero-CPU OWL Display Engine 8-tap HW upscaler on HDMI, or rotated 480x320 on built-in LCD */
+ static void video_cb(const void *data, unsigned width, unsigned height, size_t pitch)
+ {
+-    if (!data || !width || !height) return;
++    if (hardware_gpu || !data || !width || !height) return;
++    if (pix_fmt != RETRO_PIXEL_FORMAT_RGB565 || pitch < width * 2u) {
++        fputs("PCSX SGX requires RGB565 output\n", stderr);
++        exit_status = 1;
++        quit_flag = 1;
++        return;
++    }
++    if (test_frames) {
++        const uint16_t *center = (const uint16_t *)((const char *)data + (height / 2) * pitch);
++        ++video_frames;
++        uint16_t color = center[width / 2];
++        colored_frames += color != 0;
++        color_changes += color != last_color;
++        last_color = color;
++        if (test_snapshot && test_tick + 120 >= test_frames) {
++            FILE *image = fopen(test_snapshot, "wb");
++            if (!image) {
++                exit_status = 1;
++                quit_flag = 1;
++                return;
++            }
++            fprintf(image, "P6\n%u %u\n255\n", width, height);
++            for (unsigned y = 0; y < height; ++y) {
++                const uint16_t *row = (const uint16_t *)((const char *)data + y * pitch);
++                for (unsigned x = 0; x < width; ++x) {
++                    unsigned c = row[x];
++                    unsigned char rgb[] = {(c >> 11) * 255 / 31, ((c >> 5) & 63) * 255 / 63, (c & 31) * 255 / 31};
++                    fwrite(rgb, sizeof(rgb), 1, image);
++                }
++            }
++            bool failed = ferror(image);
++            if (fclose(image) || failed) { exit_status = 1; quit_flag = 1; }
++            fprintf(stderr, "PCSX_SNAPSHOT tick=%u width=%u height=%u\n", test_tick, width, height);
++            test_snapshot = NULL;
++        }
++        return;
++    }
++    if (sgx) {
++        if (!pcsx_sgx_present(sgx, data, width, height, pitch, stretch)) {
++            exit_status = 1;
++            quit_flag = 1;
++        }
++        return;
++    }
+     if (hdmi_hw && de_regs) {
+         unsigned w = width <= (unsigned)fb_xres ? width : (unsigned)fb_xres;
+         unsigned h = height <= (unsigned)fb_yres ? height : (unsigned)fb_yres;
+@@ -686,8 +847,9 @@
+     *ax_u = mirror_dpad && (dy_l < -140);
+ }
+ 
+-static void input_poll_cb(void)
+-{
++static void input_poll(void)
++{
++    if (test_frames) return;
+     static int ax_u = 0, ax_d = 0, ax_l = 0, ax_r = 0;
+     struct input_event ev[32];
+     for (int i = 0; i < 8; i++) {
+@@ -736,11 +898,19 @@
+     joy[RETRO_DEVICE_ID_JOYPAD_RIGHT] = dpad_held[3] | ax_r;
+ }
+ 
++static void input_poll_cb(void)
++{
++    uint64_t start = timing_active ? pcsx_time_us() : 0;
++    input_poll();
++    if (start) timing_input_us += pcsx_time_us() - start;
++}
++
+ static int16_t input_state_cb(unsigned port, unsigned dev, unsigned idx, unsigned id)
+ {
+     if (port != 0) return 0;
+     unsigned base_dev = dev & 0xFFU;
+-    if (base_dev == RETRO_DEVICE_JOYPAD && id < 16) return joy[id];
++    if (base_dev == RETRO_DEVICE_JOYPAD && id < 16)
++        return test_tick && test_input ? (test_input[test_tick - 1] >> id) & 1 : joy[id];
+     if (base_dev == RETRO_DEVICE_ANALOG && idx < 2 && id < 2) return analog[idx][id];
+     return 0;
+ }
+@@ -826,6 +996,27 @@
+         }
+     }
+     free(buf);
++    return ok;
++}
++
++static bool test_state_io(const char *path, bool write)
++{
++    if (!p_serialize_size || !p_serialize || !p_unserialize) return false;
++    size_t size = p_serialize_size();
++    void *state = size ? malloc(size) : NULL;
++    if (!state) return false;
++    FILE *stream = fopen(path, write ? "wb" : "rb");
++    bool ok = false;
++    if (stream) {
++        if (write)
++            ok = p_serialize(state, size) && fwrite(state, 1, size, stream) == size;
++        else
++            ok = fread(state, 1, size, stream) == size && fgetc(stream) == EOF &&
++                 !ferror(stream) && p_unserialize(state, size);
++        if (fclose(stream)) ok = false;
++    }
++    free(state);
++    fprintf(stderr, "PCSX_TEST_STATE %s=%d bytes=%zu\n", write ? "saved" : "loaded", ok, size);
+     return ok;
+ }
+ 
+@@ -999,10 +1190,14 @@
+ 
+ static void run_quick_menu(void)
+ {
+-    if (hdmi_hw) { quit_flag = 1; return; }
++    if (fb_xres != 320 || fb_yres != 480 || rotation != 1) { quit_flag = 1; return; }
+     openatm_lcd_close(&lcd_de);
+     /* Draw menu directly onto the currently displayed page */
+-    int vis_page = (fb_page + fb_pages - 1) % fb_pages;
++    struct fb_var_screeninfo displayed;
++    if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &displayed) ||
++        displayed.yoffset % fb_yres || displayed.yoffset / fb_yres >= (unsigned)fb_pages)
++        return;
++    unsigned vis_page = displayed.yoffset / fb_yres;
+     draw_fb = fb_mem + (size_t)vis_page * (size_t)fb_yres * (size_t)fb_stride16;
+     /* Dim current game frame on LCD as crisp translucent backdrop */
+     for (int Y = 0; Y < 320; Y++) {
+@@ -1025,7 +1220,7 @@
+     struct input_event ev[32];
+     for (int i = 0; i < 8; i++) if (evfds[i] >= 0) while (read(evfds[i], ev, sizeof(ev)) > 0) {}
+ 
+-    for (;;) {
++    while (!quit_flag) {
+         if (dirty) {
+             dirty = 0;
+             int bx = 48, by = 10, bw = 384, bh = 300;
+@@ -1161,9 +1356,134 @@
+     if (pcm_fd >= 0) ioctl(pcm_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
+ }
+ 
++struct tick_timing {
++    struct pcsx_stage_profile before;
++    uint64_t wall_start, cpu_start, audio_before, core, audio_in_core, sleep;
++};
++
++static void write_frame_timing(unsigned tick, const struct tick_timing *t,
++                               void (*get_stages)(struct pcsx_stage_profile *))
++{
++    struct pcsx_stage_profile after;
++    get_stages(&after);
++    uint64_t end = pcsx_time_us();
++    uint64_t wall = end - t->wall_start;
++    uint64_t cpu_end = pcsx_stage_time(CLOCK_THREAD_CPUTIME_ID);
++    uint64_t cpu = t->cpu_start && cpu_end >= t->cpu_start ? cpu_end - t->cpu_start : 0;
++    uint64_t gap = timing_end && t->wall_start >= timing_end ? t->wall_start - timing_end : 0;
++    timing_end = end;
++#define DELTA(field) (after.field - t->before.field)
++    uint64_t measured = DELTA(draw_us) + DELTA(upload_us) + DELTA(present_us) + DELTA(capture_us) +
++                        DELTA(gp0_other_us) + DELTA(cd_us) + DELTA(spu_us) + timing_input_us + t->audio_in_core;
++    uint64_t audio_after = timing_audio_us - t->audio_in_core;
++    uint64_t known = t->core + t->audio_before + audio_after + t->sleep;
++    const uint64_t columns[] = {
++        wall, cpu, gap, t->core, DELTA(execute_us), DELTA(gp0_other_us), DELTA(draw_us), DELTA(upload_us),
++        DELTA(present_us), DELTA(egl_us), DELTA(capture_us), DELTA(cd_us), DELTA(cd_lock_us), DELTA(spu_us),
++        timing_input_us, t->audio_in_core, t->audio_before, audio_after, timing_pcm_us, t->sleep,
++        t->core >= measured ? t->core - measured : 0, measured > t->core ? measured - t->core : 0,
++        wall >= known ? wall - known : 0,
++        DELTA(draws), DELTA(triangles), DELTA(upload_bytes), DELTA(presents),
++        DELTA(draw_samples), DELTA(draw_sample_wall_us), DELTA(draw_sample_cpu_us), t->wall_start,
++    };
++#undef DELTA
++    fprintf(frame_timing_file, "%u", tick);
++    for (unsigned i = 0; i < sizeof(columns) / sizeof(*columns); ++i)
++        fprintf(frame_timing_file, ",%" PRIu64, columns[i]);
++    fputc('\n', frame_timing_file);
++}
++
+ int main(int argc, char **argv)
+ {
+     if (argc < 2) { fprintf(stderr, "Usage: %s <core.so> [rom]\n", argv[0]); return 1; }
++    const char *limit = getenv("PCSX_HEADLESS_FRAMES");
++    if (limit) {
++        char *end;
++        unsigned long parsed = strtoul(limit, &end, 10);
++        if (*end || parsed < 1 || parsed > 7200 || argc != 3) return 2;
++        test_frames = (unsigned)parsed;
++    }
++    const char *bench = getenv("PCSX_BENCH_FRAMES");
++    if (bench) {
++        char *end;
++        unsigned long parsed = strtoul(bench, &end, 10);
++        if (*end || parsed < 1 || parsed > 36000) return 2;
++        bench_frames = (unsigned)parsed;
++    }
++    bool test_gles = test_frames && getenv("PCSX_TEST_GLES");
++    hardware_gpu = (!test_frames || test_gles) && getenv("PCSX_GPU_PLUGIN");
++    unsigned timing_from = 1;
++    const char *timing_path = getenv("PCSX_FRAME_TIMING");
++    if (timing_path) {
++        unsigned limit = test_frames ? test_frames : bench_frames;
++        if (!limit) return 2;
++        const char *from = getenv("PCSX_FRAME_TIMING_FROM");
++        if (from) {
++            char *end;
++            unsigned long parsed = strtoul(from, &end, 10);
++            if (*end || !parsed || parsed > limit) return 2;
++            timing_from = (unsigned)parsed;
++        }
++        frame_timing_file = fopen(timing_path, "w");
++        if (!frame_timing_file) { perror("PCSX frame timing"); return 2; }
++        fputs("tick,wall_us,thread_cpu_us,gap_us,core_us,execute_us,gp0_other_us,draw_us,upload_us,"
++              "present_us,egl_us,capture_us,cd_us,cd_lock_us,spu_us,input_us,audio_in_core_us,"
++              "audio_before_us,audio_after_us,pcm_us,sleep_us,core_other_us,core_overlap_us,outside_us,"
++              "draws,triangles,upload_bytes,presents,draw_samples,draw_sample_wall_us,draw_sample_cpu_us,tick_start_us\n",
++              frame_timing_file);
++    }
++    bool profile = test_frames || frame_timing_file || getenv("PCSX_PROFILE");
++    unsigned gpu_warmup = 0;
++    const char *warmup = test_gles ? getenv("PCSX_TEST_GLES_WARMUP") : NULL;
++    if (warmup) {
++        char *end;
++        unsigned long parsed = strtoul(warmup, &end, 10);
++        if (*end || !parsed || parsed >= test_frames) return 2;
++        gpu_warmup = (unsigned)parsed;
++        unsetenv("PCSX_TEST_GLES_WINDOW_OPEN");
++    }
++    unsigned capture_tick = 0;
++    unsigned save_state_tick = 0;
++    const char *state_load = getenv("PCSX_TEST_STATE_LOAD"), *state_save = NULL;
++    if (test_frames || (bench_frames && getenv("PCSX_TEST_DIRECTORY"))) {
++        if (!state_load) state_load = getenv("PCSX_TEST_STATE_LOAD");
++        state_save = getenv("PCSX_TEST_STATE_SAVE");
++        if (state_save) {
++            const char *at = getenv("PCSX_TEST_STATE_TICK");
++            char *end;
++            unsigned long tick = at ? strtoul(at, &end, 10) : 0;
++            if (!tick || *end || tick > (test_frames ? test_frames : bench_frames)) return 2;
++            save_state_tick = (unsigned)tick;
++        }
++        const char *replay = getenv("PCSX_TEST_REPLAY");
++        if (replay) {
++            unsigned replay_frames = test_frames ? test_frames : bench_frames;
++            if (replay_frames > 7200) return 2;
++            FILE *file = fopen(replay, "rb");
++            if (!file) return 2;
++            test_input = calloc(replay_frames, sizeof(*test_input));
++            bool valid = test_input && fread(test_input, sizeof(*test_input), replay_frames, file) == replay_frames;
++            fclose(file);
++            if (!valid) return 2;
++        }
++        const char *capture = hardware_gpu ? getenv("PCSX_GPU_CAPTURE_TICK") : NULL;
++        if (capture) {
++            char *end;
++            unsigned long tick = strtoul(capture, &end, 10);
++            if (*end || !tick || tick >= (test_frames ? test_frames : bench_frames)) return 2;
++            capture_tick = (unsigned)tick;
++            unsetenv("PCSX_GPU_CAPTURE_NOW");
++        }
++    }
++    if (test_frames) {
++        const char *trace = getenv("PCSX_TEST_TRACE");
++        const char *pcm = getenv("PCSX_TEST_PCM");
++        test_snapshot = getenv("PCSX_TEST_SNAPSHOT");
++        if (trace && !(test_trace = fopen(trace, "w"))) return 2;
++        if (pcm && !(test_pcm = fopen(pcm, "wb"))) return 2;
++        if (test_trace) fputs("tick,wall_us,thread_cpu_us,audio_frames,video_frames,center_rgb565,"
++                              "gp0_triangles,gp0_textured,neon_cpu_us\n", test_trace);
++    }
+     signal(SIGTERM, on_sig);
+     signal(SIGINT, on_sig);
+     dlopen("/usr/lib/libgcompat.so", RTLD_NOW | RTLD_GLOBAL);
+@@ -1183,6 +1503,13 @@
+     bool (*retro_load_game)(const struct retro_game_info *) = dlsym(dl, "retro_load_game");
+     void (*retro_unload_game)(void) = dlsym(dl, "retro_unload_game");
+     void (*retro_run)(void) = dlsym(dl, "retro_run");
++    void (*neon_profile)(uint32_t *) = test_trace ? dlsym(dl, "retro_pcsx_neon_profile") : NULL;
++    void (*get_stages)(struct pcsx_stage_profile *) = frame_timing_file ? dlsym(dl, "retro_pcsx_stage_profile") : NULL;
++    if (frame_timing_file && !get_stages) {
++        fputs("PCSX frame timing requires a matching core\n", stderr);
++        fclose(frame_timing_file);
++        return 2;
++    }
+     p_reset          = dlsym(dl, "retro_reset");
+     p_serialize_size = dlsym(dl, "retro_serialize_size");
+     p_serialize      = dlsym(dl, "retro_serialize");
+@@ -1192,36 +1519,66 @@
+     p_set_ctrl_dev   = dlsym(dl, "retro_set_controller_port_device");
+     is_psx_core      = (strstr(argv[1], "pcsx") != NULL);
+ 
+-    fb_fd = open("/dev/fb0", O_RDWR);
+-    if (fb_fd < 0) { perror("fb"); return 1; }
+-    struct fb_fix_screeninfo f;
+-    ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var); ioctl(fb_fd, FBIOGET_FSCREENINFO, &f);
+-    fb_xres = fb_var.xres; fb_yres = fb_var.yres; fb_stride16 = f.line_length / 2; fb_phys = (uint32_t)f.smem_start;
+-    fb_pages = (fb_var.yres_virtual >= fb_var.yres * 3) ? 3 : (fb_var.yres_virtual >= fb_var.yres * 2) ? 2 : 1;
+-    fb_mem = mmap(NULL, f.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
+-    draw_fb = fb_mem;
+-    memset(fb_mem, 0, (size_t)fb_pages * (size_t)fb_stride16 * (size_t)fb_yres * 2);
+-    ioctl(fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
+-    fb_var.xoffset = 0; fb_var.yoffset = 0; ioctl(fb_fd, FBIOPAN_DISPLAY, &fb_var);
+-
+-    /* Ensure ATC2603C ADC stick mode matches desktop (xgbjoyx11); never EVIOCGRAB so xgbpowerd handles VOL+/VOL-/POWER/screenshot */
+-    {
+-        int kfd = open(KEYMODE_SYS, O_WRONLY);
+-        if (kfd >= 0) { (void)write(kfd, "1\n", 2); close(kfd); }
+-    }
+-    for (int i = 0; i < 8; i++) {
+-        char p[32], name[64] = ""; snprintf(p, sizeof(p), "/dev/input/event%d", i);
+-        int efd = open(p, O_RDONLY | O_NONBLOCK);
+-        if (efd < 0) continue;
+-        ioctl(efd, EVIOCGNAME(sizeof(name)), name);
+-        if (strstr(name, "onoff")) { close(efd); continue; }
+-        evfds[i] = efd;
+-    }
+-
+-    init_dirs_and_opts();
+-    detect_system(argv[1], argc >= 3 ? argv[2] : NULL);
+-    load_sys_cfg();
+-    cpu_apply(cpu_effective_khz());
++    size_t framebuffer_bytes = 0;
++    if (!test_frames) {
++        const char *path = getenv("OPENATM_PORT_FB");
++        const char *orientation = getenv("OPENATM_PORT_ROTATION");
++        if (orientation && !strcmp(orientation, "cw")) rotation = 1;
++        if (orientation && !strcmp(orientation, "ccw")) rotation = -1;
++        fb_fd = open(path ? path : "/dev/fb0", O_RDWR | O_CLOEXEC);
++        if (fb_fd < 0) { perror("fb"); return 1; }
++        struct fb_fix_screeninfo f;
++        if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) || ioctl(fb_fd, FBIOGET_FSCREENINFO, &f)) {
++            perror("framebuffer information");
++            return 1;
++        }
++        fb_xres = fb_var.xres;
++        fb_yres = fb_var.yres;
++        if (!fb_xres || !fb_yres || fb_var.bits_per_pixel != 16 ||
++            f.line_length < (unsigned)fb_xres * 2 || f.line_length % 2) {
++            fputs("PCSX SGX requires an RGB565 framebuffer\n", stderr);
++            return 1;
++        }
++        fb_stride16 = f.line_length / 2;
++        fb_pages = f.smem_len / f.line_length / fb_yres;
++        framebuffer_bytes = f.smem_len;
++        fb_mem = mmap(NULL, framebuffer_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
++        if (fb_mem == MAP_FAILED) { perror("mmap framebuffer"); return 1; }
++        if (!hardware_gpu) {
++            sgx = pcsx_sgx_open(fb_fd, rotation ? fb_yres : fb_xres,
++                                rotation ? fb_xres : fb_yres, rotation);
++            if (!sgx) return 1;
++        }
++
++        for (int i = 0; i < 8; i++) {
++            char p[32], name[64] = "";
++            snprintf(p, sizeof(p), "/dev/input/event%d", i);
++            int efd = open(p, O_RDONLY | O_NONBLOCK);
++            if (efd < 0) continue;
++            ioctl(efd, EVIOCGNAME(sizeof(name)), name);
++            if (strstr(name, "onoff")) { close(efd); continue; }
++            evfds[i] = efd;
++        }
++        detect_system(argv[1], argc >= 3 ? argv[2] : NULL);
++        if (!bench_frames || !getenv("PCSX_TEST_DIRECTORY")) {
++            init_dirs_and_opts();
++            load_sys_cfg();
++        }
++    }
++    if (test_frames || (bench_frames && getenv("PCSX_TEST_DIRECTORY"))) {
++        const char *scratch = getenv("PCSX_TEST_DIRECTORY");
++        if (!scratch || strlen(scratch) >= sizeof(sys_dir) || strlen(scratch) >= sizeof(save_dir))
++            return 2;
++        strcpy(sys_dir, scratch);
++        strcpy(save_dir, scratch);
++        set_opt_default("pcsx_rearmed_drc", "enabled");
++        set_opt_default("pcsx_rearmed_spu_thread", test_gles ? "disabled" : "enabled");
++        const char *readahead = test_frames ? getenv("PCSX_TEST_READAHEAD") : NULL;
++        if (readahead && strcmp(readahead, "8") && strcmp(readahead, "32")) return 2;
++        set_opt_default("pcsx_rearmed_cd_readahead", readahead ? readahead : test_gles ? "0" : "8");
++        set_opt_default("pcsx_rearmed_drc_thread", test_gles ? "disabled" : "enabled");
++        set_opt_default("pcsx_rearmed_frameskip_type", "disabled");
++    }
+     retro_set_environment(env_cb);
+     retro_init();
+     retro_set_video_refresh(video_cb);
+@@ -1237,8 +1594,7 @@
+     if (argc >= 3 && argv[2][0]) {
+         init_rom_stem(argv[2]);
+         gi.path = argv[2];
+-        struct stat st;
+-        if (!si.need_fullpath || (stat(argv[2], &st) == 0 && st.st_size > 0 && st.st_size <= 16 * 1024 * 1024)) {
++        if (!si.need_fullpath) {
+             FILE *rf = fopen(argv[2], "rb");
+             if (!rf) { perror(argv[2]); goto cleanup; }
+             fseek(rf, 0, SEEK_END); gi.size = ftell(rf); fseek(rf, 0, SEEK_SET);
+@@ -1254,18 +1610,32 @@
+     }
+     if (!loaded) { fprintf(stderr, "retro_load_game failed\n"); goto cleanup; }
+     apply_controller_mode();
+-    sram_io(0); /* auto-load battery/memory-card SRAM save */
++    if (!test_frames) sram_io(0); /* auto-load battery/memory-card SRAM save */
++    if (state_load && !test_state_io(state_load, false)) goto cleanup;
++    exit_status = 0;
+ 
+     struct retro_system_av_info av = { 0 };
+     retro_get_system_av_info(&av);
+     double fps = av.timing.fps > 10.0 ? av.timing.fps : 60.0;
+-    alsa_open((unsigned)(av.timing.sample_rate > 0 ? av.timing.sample_rate : 44100));
++    if (!test_frames) alsa_open((unsigned)(av.timing.sample_rate > 0 ? av.timing.sample_rate : 44100));
+ 
+     long frame_ns = (long)(1000000000.0 / fps);
+     struct timespec next_ts;
+     clock_gettime(CLOCK_MONOTONIC, &next_ts);
+ 
++    unsigned ticks = 0, late_ticks = 0;
++    uint64_t pacing_sleep_us = 0;
+     while (!quit_flag) {
++        struct tick_timing timing = {0};
++        timing_active = frame_timing_file && ticks + 1 >= timing_from;
++        if (timing_active) {
++            timing.wall_start = pcsx_time_us();
++            timing.cpu_start = pcsx_stage_time(CLOCK_THREAD_CPUTIME_ID);
++            get_stages(&timing.before);
++            timing_audio_us = timing_pcm_us = timing_input_us = 0;
++        }
++        uint64_t audio_start = timing_active ? pcsx_time_us() : 0;
++        if (hardware_gpu && pcm_queue.pending) alsa_flush_queue();
+         if (audio_buf_cb && pcm_fd >= 0 && hw_buf_frames > 0) {
+             snd_pcm_sframes_t del = 0;
+             unsigned occ = 50;
+@@ -1275,8 +1645,59 @@
+             }
+             audio_buf_cb(true, occ, occ < 25);
+         }
++        if (audio_start) timing.audio_before = pcsx_time_us() - audio_start;
+         frame_audio_frames = 0;
++        uint64_t started = profile ? pcsx_time_us() : 0;
++        uint64_t before_present = profile ? pcsx_sgx_present_us(sgx) : 0;
++        struct timespec cpu_started = {0};
++        if (test_trace) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_started);
++        if (test_frames || test_input) test_tick = ticks + 1;
++        if (gpu_warmup && ticks + 1 == gpu_warmup) {
++            if (setenv("PCSX_TEST_GLES_WINDOW_OPEN", "1", 1)) { exit_status = 1; break; }
++            fprintf(stderr, "PCSX_GLES_WINDOW tick=%u\n", gpu_warmup);
++        }
++        if (capture_tick && ticks + 1 == capture_tick) {
++            if (setenv("PCSX_GPU_CAPTURE_NOW", "1", 1)) { exit_status = 1; break; }
++            fprintf(stderr, "PCSX_CAPTURE_REQUEST tick=%u\n", capture_tick);
++        }
++        if (test_trace) test_audio_frames = 0;
++        uint64_t run_start = timing_active ? pcsx_time_us() : 0;
+         retro_run();
++        if (run_start) {
++            timing.core = pcsx_time_us() - run_start;
++            timing.audio_in_core = timing_audio_us;
++        }
++        ++ticks;
++        if (ticks == save_state_tick && !test_state_io(state_save, true)) {
++            exit_status = 1;
++            break;
++        }
++        if (profile) {
++            uint64_t duration = pcsx_time_us() - started;
++            uint64_t video = pcsx_sgx_present_us(sgx) - before_present;
++            if (duration > video) core_us += duration - video;
++        }
++        if (test_frames) {
++            if (timing_active) write_frame_timing(ticks, &timing, get_stages);
++            if (test_trace) {
++                struct timespec cpu_now;
++                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_now);
++                int64_t cpu_us = (int64_t)(cpu_now.tv_sec - cpu_started.tv_sec) * 1000000
++                               + (cpu_now.tv_nsec - cpu_started.tv_nsec) / 1000;
++                uint32_t gpu_stats[3] = {0};
++                if (neon_profile) neon_profile(gpu_stats);
++                fprintf(test_trace, "%u,%llu,%lld,%u,%u,%u,%u,%u,%u\n", ticks,
++                        (unsigned long long)(pcsx_time_us() - started), (long long)cpu_us,
++                        test_audio_frames, video_frames, last_color,
++                        gpu_stats[0], gpu_stats[1], gpu_stats[2]);
++            }
++            if (ticks >= test_frames) break;
++            continue;
++        }
++        if (quit_flag || (bench_frames && ticks >= bench_frames)) {
++            if (timing_active) write_frame_timing(ticks, &timing, get_stages);
++            break;
++        }
+         if (menu_req) {
+             run_quick_menu();
+             if (quit_flag) break;
+@@ -1285,29 +1706,65 @@
+         }
+         if (sample_qn) { audio_batch_cb(sample_q, sample_qn); sample_qn = 0; }
+         /* When ALSA is active, blocking WRITEI_FRAMES paces to the DAC crystal with zero drift/XRUNs */
+-        if (pcm_fd < 0 || frame_audio_frames == 0) {
++        if (hardware_gpu || pcm_fd < 0 || frame_audio_frames == 0) {
+             next_ts.tv_nsec += frame_ns;
+             while (next_ts.tv_nsec >= 1000000000L) { next_ts.tv_sec++; next_ts.tv_nsec -= 1000000000L; }
+             struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+-            if (now.tv_sec < next_ts.tv_sec || (now.tv_sec == next_ts.tv_sec && now.tv_nsec < next_ts.tv_nsec))
++            if (now.tv_sec < next_ts.tv_sec || (now.tv_sec == next_ts.tv_sec && now.tv_nsec < next_ts.tv_nsec)) {
+                 clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_ts, NULL);
+-            else
++                if (profile && hardware_gpu) {
++                    uint64_t slept = pcsx_time_us() - ((uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000);
++                    pacing_sleep_us += slept;
++                    if (timing_active) timing.sleep = slept;
++                }
++            } else if (hardware_gpu) {
++                ++late_ticks;
++                uint64_t stamp = (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
++                uint64_t deadline = (uint64_t)next_ts.tv_sec * 1000000000 + next_ts.tv_nsec;
++                deadline = pcsx_limit_frame_debt(deadline, stamp, frame_ns);
++                next_ts.tv_sec = deadline / 1000000000;
++                next_ts.tv_nsec = deadline % 1000000000;
++            } else {
+                 next_ts = now;
+-        }
+-    }
+-    sram_io(1); /* auto-save battery/memory-card SRAM on exit */
++            }
++        }
++        if (timing_active) write_frame_timing(ticks, &timing, get_stages);
++    }
++    timing_active = false;
++    if (profile)
++        fprintf(stderr, "PCSX_PROFILE ticks=%u core_wall_us=%llu headless_video=%u colored=%u changes=%u\n",
++                ticks, (unsigned long long)core_us, video_frames, colored_frames, color_changes);
++    if (profile && hardware_gpu) {
++        fprintf(stderr, "PCSX_AUDIO pcm=%d rate=%u buffer_frames=%lu xruns=%u dropped=%llu eagain=%u pending=%zu "
++                        "submitted=%llu starts=%u stall_state=%d status_error=%d\n",
++                pcm_fd >= 0, hw_rate, (unsigned long)hw_buf_frames, audio_xruns,
++                (unsigned long long)dropped_audio, audio_would_block, pcm_queue.pending,
++                (unsigned long long)audio_submitted, audio_starts, audio_stall_state, audio_status_error);
++        fprintf(stderr, "PCSX_PACE sleep_us=%llu late_ticks=%u\n",
++                (unsigned long long)pacing_sleep_us, late_ticks);
++        fprintf(stderr, "PCSX_PCM_POINTERS samples=%u moves=%u first_hw=%lu last_hw=%lu appl=%lu\n",
++                audio_ptr_samples, audio_ptr_moves, audio_first_hw_ptr, audio_hw_ptr, audio_appl_ptr);
++    }
++    if (test_frames) {
++        if (ticks != test_frames || (!hardware_gpu && !video_frames)) exit_status = 1;
++    } else if (!bench_frames) {
++        sram_io(1); /* auto-save battery/memory-card SRAM on exit */
++    }
+     retro_unload_game();
+ cleanup:
+     openatm_lcd_close(&lcd_de);
+     retro_deinit();
++    free(test_input);
++    if (test_pcm && fclose(test_pcm)) exit_status = 1;
++    if (test_trace && fclose(test_trace)) exit_status = 1;
++    if (frame_timing_file && fclose(frame_timing_file)) exit_status = 1;
+     if (rom_buf) free(rom_buf);
+     if (pcm_fd >= 0) close(pcm_fd);
++    if (!pcsx_sgx_close(sgx)) exit_status = 1;
+     if (fb_fd >= 0) {
+-        fb_var.xoffset = 0; fb_var.yoffset = 0;
+-        ioctl(fb_fd, FBIOPAN_DISPLAY, &fb_var);
++        munmap(fb_mem, framebuffer_bytes);
+         close(fb_fd);
+     }
+     for (int i = 0; i < 8; i++) if (evfds[i] >= 0) close(evfds[i]);
+-    cpu_apply(0); /* back to the global perf-mode profile for menus */
+-    return 0;
+-}
++    return exit_status;
++}

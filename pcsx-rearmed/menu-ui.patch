@@ -1,0 +1,994 @@
+diff --git a/userspace/xgbretro.c b/userspace/xgbretro.c
+index 12ffe6f..20ab94b 100644
+--- a/userspace/xgbretro.c
++++ b/userspace/xgbretro.c
+@@ -32,6 +32,7 @@
+ #include "pcm-pump.h"
+ #include "pcsx-frame-clock.h"
+ #include "pcsx-stage-profile.h"
++#include "pcsx-menu.h"
+ #include "../include/openatm-lcd-client.h"
+ 
+ /* --- Minimal Libretro ABI --- */
+@@ -121,13 +122,38 @@ static int16_t analog[2][2] = { { 0, 0 }, { 0, 0 } }; /* [0]=Left(X,Y), [1]=Righ
+ static int analog_mode = 1; /* 1 = true 16-bit analog DualShock, 0 = digital pad + stick-to-dpad */
+ static int is_psx_core = 0;
+ static int dpad_held[4] = { 0, 0, 0, 0 }; /* up, down, left, right */
+-static int evfds[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
++static int evfds[16] = { -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 };
++static uint8_t ev_mono[16];
+ static int adc_center[4] = { 515, 515, 515, 515 };
++static int adc_sign[4] = { 1, 1, 1, 1 };
++static char adc_path[64] = "";
+ static int adc_ready = 0;
+ static volatile sig_atomic_t quit_flag = 0;
+ static void on_sig(int s) { (void)s; quit_flag = 1; }
+ static volatile int menu_req = 0;
+ static int save_slot = 0;
++static bool uncap = false;
++static bool software_interactive = false;
++static bool core_vars_dirty = false;
++static bool picker_only = false;
++static char onion_dir[64] = "/tmp";
++static char current_rom_path[320] = "";
++static struct pcsx_sgx_cfg sgx_cfg;
++static struct pcsx_ctrl_cfg ctrl_cfg;
++static void (*p_render_overlay)(const uint16_t *, int, int) = NULL;
++static void (*p_render_stretch)(int) = NULL;
++static void (*p_render_monitor)(int) = NULL;
++static void (*p_render_vsync)(int) = NULL;
++static void (*p_cheat_reset)(void) = NULL;
++static void (*p_cheat_set)(unsigned, bool, const char *) = NULL;
++static void boost_psx_clock_if_below(int min_pct);
++static void apply_fps60_patches(int force);
++static void detect_onion_dir(void);
++static void load_all_user_cfgs(void);
++static void apply_sync_mode_opts(int live);
++static void present_fb_rgb565(const void *data, unsigned width, unsigned height, size_t pitch, int stretch_mode);
++static void resolve_sgx_overlay_syms(void);
++static void pcsx_run_menu_ui(int start_page);
+ static char rom_stem[160] = "game";
+ static size_t (*p_serialize_size)(void) = NULL;
+ static bool (*p_serialize)(void *, size_t) = NULL;
+@@ -136,8 +161,6 @@ static void (*p_reset)(void) = NULL;
+ static void *(*p_get_mem_data)(unsigned) = NULL;
+ static size_t (*p_get_mem_size)(unsigned) = NULL;
+ static void (*p_set_ctrl_dev)(unsigned, unsigned) = NULL;
+-#define ADC_SYS "/sys/devices/b0188000.i2c/i2c-2/2-0065/atc2603c-adckeypad.0/input/input1/debug_adckey"
+-#define KEYMODE_SYS "/sys/devices/b0188000.i2c/i2c-2/2-0065/atc2603c-adckeypad.0/input/input1/key_mode"
+ static int pcm_fd = -1;
+ static unsigned core_rate = 44100, hw_rate = 44100;
+ static snd_pcm_uframes_t hw_buf_frames = 8192;
+@@ -171,25 +194,14 @@ static void set_opt_default(const char *k, const char *v)
+ 
+ static void init_dirs_and_opts(void)
+ {
+-    struct stat st;
+-    if (stat("/mnt/sd/onion", &st) == 0) {
+-        mkdir("/mnt/sd/onion/BIOS", 0755);
+-        mkdir("/mnt/sd/onion/Saves", 0755);
+-        mkdir("/mnt/sd/onion/Saves/States", 0755);
+-        snprintf(sys_dir, sizeof(sys_dir), "/mnt/sd/onion/BIOS");
+-        snprintf(save_dir, sizeof(save_dir), "/mnt/sd/onion/Saves");
+-    }
+-    /* Load persistent xgbretro UI settings (scale mode + save slot) */
+-    FILE *cf = fopen("/mnt/sd/onion/xgbretro.cfg", "r");
+-    if (cf) {
+-        char ln[64];
+-        while (fgets(ln, sizeof(ln), cf)) {
+-            int val = 0;
+-            if (sscanf(ln, "stretch=%d", &val) == 1 && val >= 0 && val <= 2) stretch = val;
+-            else if (sscanf(ln, "slot=%d", &val) == 1 && val >= 0 && val <= 9) save_slot = val;
+-            else if (sscanf(ln, "analog=%d", &val) == 1 && (val == 0 || val == 1)) analog_mode = val;
+-        }
+-        fclose(cf);
++    detect_onion_dir();
++    if (strcmp(onion_dir, "/tmp") != 0) {
++        char d[96];
++        snprintf(d, sizeof(d), "%s/BIOS", onion_dir); mkdir(d, 0755);
++        snprintf(d, sizeof(d), "%s/Saves", onion_dir); mkdir(d, 0755);
++        snprintf(d, sizeof(d), "%s/Saves/States", onion_dir); mkdir(d, 0755);
++        snprintf(sys_dir, sizeof(sys_dir), "%s/BIOS", onion_dir);
++        snprintf(save_dir, sizeof(save_dir), "%s/Saves", onion_dir);
+     }
+     /* Optimal dual-core Cortex-A5 speed + clean-audio defaults for PS1 (pcsx_rearmed) */
+     set_opt_default("pcsx_rearmed_drc", "enabled");
+@@ -199,26 +211,32 @@ static void init_dirs_and_opts(void)
+     set_opt_default("pcsx_rearmed_frameskip_type", "disabled");
+     set_opt_default("pcsx_rearmed_frameskip_threshold", "33");
+     set_opt_default("pcsx_rearmed_cd_readahead", "8");
+-    set_opt_default("pcsx_rearmed_psxclock", "57");
+-
+-    /* User overrides from /mnt/sd/onion/core_options.cfg (key = value) */
+-    FILE *f = fopen("/mnt/sd/onion/core_options.cfg", "r");
+-    if (!f) return;
+-    char line[160];
+-    while (fgets(line, sizeof(line), f)) {
+-        char *eq = strchr(line, '=');
+-        if (!eq || line[0] == '#') continue;
+-        *eq = '\0';
+-        char *k = line, *v = eq + 1;
+-        while (*k == ' ' || *k == '\t') k++;
+-        char *ke = k + strlen(k);
+-        while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = '\0';
+-        while (*v == ' ' || *v == '\t' || *v == '"') v++;
+-        char *ve = v + strlen(v);
+-        while (ve > v && (ve[-1] == '\n' || ve[-1] == '\r' || ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '"')) *--ve = '\0';
+-        if (*k && *v) set_opt_default(k, v);
++    set_opt_default("pcsx_rearmed_psxclock", "100");
++
++    /* User overrides from onion_dir/core_options.cfg (key = value) */
++    char cfg_p[128];
++    snprintf(cfg_p, sizeof(cfg_p), "%s/core_options.cfg", onion_dir);
++    FILE *f = fopen(cfg_p, "r");
++    if (f) {
++        char line[160];
++        while (fgets(line, sizeof(line), f)) {
++            char *eq = strchr(line, '=');
++            if (!eq || line[0] == '#') continue;
++            *eq = '\0';
++            char *k = line, *v = eq + 1;
++            while (*k == ' ' || *k == '\t') k++;
++            char *ke = k + strlen(k);
++            while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = '\0';
++            while (*v == ' ' || *v == '\t' || *v == '"') v++;
++            char *ve = v + strlen(v);
++            while (ve > v && (ve[-1] == '\n' || ve[-1] == '\r' || ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '"')) *--ve = '\0';
++            if (*k && *v) set_opt_default(k, v);
++        }
++        fclose(f);
+     }
+-    fclose(f);
++    load_all_user_cfgs();
++    if (!bench_frames && !test_frames) apply_sync_mode_opts(0);
++    if (sgx_cfg.fps60) boost_psx_clock_if_below(100);
+ }
+ 
+ static void log_cb(int level, const char *fmt, ...)
+@@ -239,7 +256,7 @@ static bool env_cb(unsigned cmd, void *data)
+         audio_buf_cb = data ? *(void (**)(bool, unsigned, bool))data : NULL;
+         return true;
+     case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
+-        if (data) *(bool *)data = false;
++        if (data) { *(bool *)data = core_vars_dirty; core_vars_dirty = false; }
+         return true;
+     case RETRO_ENVIRONMENT_GET_VARIABLE: {
+         struct retro_variable *rv = (struct retro_variable *)data;
+@@ -278,6 +295,9 @@ static int pcsx_mixer_volume(int level)
+ /* Direct ALSA S32_LE stereo output (HDMI pcmC1D0p when HDMI active, else speaker/earphone pcmC0D0p) */
+ static struct pcm_pump pump = PCM_PUMP_INIT;
+ static bool stretch_audio;
++static bool alsa_free_running = false;
++static struct pcsx_alsa_delay_tracker alsa_delay_tr;
++static uint16_t audio_peak_abs;
+ static int16_t tick_pcm[2 * 3072];
+ static unsigned tick_samples, stretched, source_samples, stretch_calls, delay_errors;
+ 
+@@ -293,7 +312,7 @@ static void alsa_open(unsigned rate)
+ 
+     stretch_audio = hardware_gpu && !getenv("PCSX_UNCAP") && getenv("PCSX_STRETCH");
+     struct snd_pcm_hw_params p;
+-    bool wide = stretch_audio;
++    unsigned target_buf = (!bench_frames && paced_audio) ? 6144u : (stretch_audio ? 8192u : 4096u);
+     for (;;) {
+         memset(&p, 0, sizeof(p));
+         for (int i = 0; i < SNDRV_PCM_HW_PARAM_LAST_INTERVAL - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL + 1; i++)
+@@ -306,13 +325,13 @@ static void alsa_open(unsigned rate)
+         p.intervals[SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].max = 2;
+         p.intervals[SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].min = req;
+         p.intervals[SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].max = req;
+-        p.intervals[SNDRV_PCM_HW_PARAM_PERIOD_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].min = 512;
++        p.intervals[SNDRV_PCM_HW_PARAM_PERIOD_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].min = (!bench_frames && paced_audio && target_buf == 6144u) ? 1024 : 512;
+         p.intervals[SNDRV_PCM_HW_PARAM_PERIOD_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].max = 1024;
+-        p.intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].min = wide ? 8192 : 4096;
+-        p.intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].max = 8192;
++        p.intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].min = target_buf;
++        p.intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].max = (target_buf == 6144u) ? 6144u : 8192u;
+         if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_HW_PARAMS, &p) == 0) break;
+         if (req != 48000) { req = 48000; continue; }
+-        if (wide) { wide = false; continue; }
++        if (target_buf > 4096u) { target_buf = 4096u; continue; }
+         close(pcm_fd); pcm_fd = -1; return;
+     }
+ 
+@@ -324,22 +343,28 @@ static void alsa_open(unsigned rate)
+     if (!buf) buf = 4096;
+     hw_buf_frames = buf;
+ 
++    alsa_free_running = (!bench_frames && !uncap && paced_audio);
+     /* Leave a period writable so nonblocking playback need not reach an exactly full ring. */
+     struct snd_pcm_sw_params sw;
+     memset(&sw, 0, sizeof(sw));
+     sw.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
+     sw.period_step = 1;
+     sw.avail_min = per;
+-    snd_pcm_uframes_t preroll = paced_audio ? hw_rate * 120 / 1000 : per * 2;
++    snd_pcm_uframes_t preroll = (!bench_frames && paced_audio)
++        ? hw_rate * 60 / 1000
++        : (paced_audio ? hw_rate * 120 / 1000 : per * 2);
+     snd_pcm_uframes_t start_limit = paced_audio && per < buf ? buf - per : buf;
+     sw.start_threshold = preroll < start_limit ? preroll : start_limit;
+-    sw.stop_threshold = buf;
+     snd_pcm_uframes_t boundary = buf;
+     while (boundary <= (snd_pcm_uframes_t)(LONG_MAX / 2)) boundary <<= 1;
++    sw.stop_threshold = alsa_free_running ? boundary : buf;
+     sw.boundary = boundary;
+     if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) < 0 && paced_audio)
+         perror("PCSX ALSA buffer parameters");
+ 
++    pcsx_alsa_delay_reset(&alsa_delay_tr);
++    alsa_delay_tr.glitches = 0;
++
+     if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_PREPARE, 0) < 0) {
+         close(pcm_fd); pcm_fd = -1;
+     }
+@@ -361,6 +386,7 @@ static ssize_t alsa_submit_queued(void *unused, const int32_t *data, size_t fram
+         if (error == EPIPE) {
+             ++audio_xruns;
+             if (!recovered && ioctl(pcm_fd, SNDRV_PCM_IOCTL_PREPARE, 0) == 0) {
++                pcsx_alsa_delay_reset(&alsa_delay_tr);
+                 recovered = true;
+                 continue;
+             }
+@@ -413,10 +439,61 @@ static void alsa_flush_queue(void)
+     if (start) timing_pcm_us += pcsx_time_us() - start;
+ }
+ 
++static unsigned last_audio_total = 0;
++
++static int alsa_query_delay_locked(unsigned *out_hw)
++{
++    snd_pcm_sframes_t raw_delay = 0;
++    if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_DELAY, &raw_delay) < 0)
++        return 0;
++    if (alsa_free_running) {
++        struct timespec ts;
++        clock_gettime(CLOCK_MONOTONIC, &ts);
++        uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++        if (pcsx_alsa_delay_update(&alsa_delay_tr, (int64_t)raw_delay,
++                                   (unsigned)hw_buf_frames, hw_rate,
++                                   now_ns, audio_submitted, out_hw)) {
++            ioctl(pcm_fd, SNDRV_PCM_IOCTL_DROP, 0);
++            ioctl(pcm_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
++            pcsx_alsa_delay_reset(&alsa_delay_tr);
++            ++audio_xruns;
++            return 0;
++        }
++        return 1;
++    }
++    if (raw_delay < 0) return 0;
++    *out_hw = (unsigned)raw_delay;
++    return 1;
++}
++
++static unsigned audio_buffered_frames(void)
++{
++    if (pcm_fd < 0) return 0;
++    if (pump.active) pthread_mutex_lock(&pump.lock);
++    unsigned hw = 0;
++    unsigned q = (unsigned)pcm_queue.pending;
++    int ok = alsa_query_delay_locked(&hw);
++    if (pump.active) pthread_mutex_unlock(&pump.lock);
++    return (ok ? hw : 0u) + q;
++}
++
+ static void alsa_output_s16(const int16_t *data, size_t frames)
+ {
+     if (paced_audio) {
+         if (pump.active) pthread_mutex_lock(&pump.lock);
++        for (int tries = 0; !uncap && !bench_frames && tries < 6 &&
++             frames > PCSX_PCM_QUEUE_FRAMES - pcm_queue.pending && !quit_flag; tries++) {
++            if (pump.active) {
++                pthread_cond_signal(&pump.ready);
++                pthread_mutex_unlock(&pump.lock);
++                nanosleep(&(struct timespec){ .tv_nsec = 3000000 }, NULL);
++                pthread_mutex_lock(&pump.lock);
++            } else {
++                alsa_flush_queue();
++                if (frames <= PCSX_PCM_QUEUE_FRAMES - pcm_queue.pending) break;
++                nanosleep(&(struct timespec){ .tv_nsec = 3000000 }, NULL);
++            }
++        }
+         if (frames > PCSX_PCM_QUEUE_FRAMES - pcm_queue.pending) alsa_flush_queue();
+         dropped_audio += frames - pcsx_pcm_enqueue(&pcm_queue, data, frames);
+         if (pump.active) {
+@@ -466,14 +543,19 @@ static void finish_audio_tick(void)
+     if (!tick_samples) return;
+     uint64_t start = timing_active ? pcsx_time_us() : 0;
+     if (pump.active) pthread_mutex_lock(&pump.lock);
+-    snd_pcm_sframes_t delay = 0;
+-    if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_DELAY, &delay) == 0 && delay >= 0) {
+-        unsigned ready = delay + pcm_queue.pending + tick_samples;
+-        unsigned target = hw_buf_frames >= 8192 ? hw_buf_frames * 3 / 4 : hw_buf_frames + (pump.active ? hw_rate / 24 : hw_rate / 80);
++    unsigned hw = 0;
++    if (alsa_query_delay_locked(&hw)) {
++        unsigned ready = hw + (unsigned)pcm_queue.pending + tick_samples;
++        last_audio_total = ready;
++        unsigned bench_target = hw_buf_frames >= 8192 ? hw_buf_frames * 3 / 4 : hw_buf_frames + (pump.active ? hw_rate / 24 : hw_rate / 80);
++        unsigned target = !bench_frames
++            ? (hw_buf_frames >= 6144 ? (unsigned)(hw_buf_frames * 55 / 100) : (unsigned)hw_buf_frames)
++            : bench_target;
+         if (ready < target && audio_submitted >= hw_buf_frames / 2) {
+             unsigned need = (target - ready) * 3 / 4;
+             unsigned extra = pcsx_stretch(tick_pcm, tick_samples, 3072, need);
+             tick_samples += extra;
++            last_audio_total += extra;
+             stretched += extra;
+             stretch_calls += extra != 0;
+         }
+@@ -524,7 +607,14 @@ static size_t audio_batch_cb(const int16_t *data, size_t frames)
+ static size_t audio_batch_cb(const int16_t *data, size_t frames)
+ {
+     uint64_t start = timing_active ? pcsx_time_us() : 0;
++    if (data && frames) {
++        for (size_t i = 0; i < frames * 2; ++i) {
++            int v = data[i];
++            uint16_t a = (uint16_t)(v < 0 ? -v : v);
++            if (a > audio_peak_abs) audio_peak_abs = a;
++        }
++    }
+     size_t written = audio_batch(data, frames);
+     if (start) timing_audio_us += pcsx_time_us() - start;
+     return written;
+ }
+@@ -727,6 +809,10 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
+         if (!present_software(data, width, height, pitch)) { exit_status = 1; quit_flag = 1; }
+         return;
+     }
++    if (software_interactive) {
++        present_fb_rgb565(data, width, height, pitch, stretch);
++        return;
++    }
+     if (sgx) {
+         if (!pcsx_sgx_present(sgx, data, width, height, pitch, stretch)) {
+             exit_status = 1;
+@@ -926,7 +1012,8 @@ static void draw_vol_osd_if_active(uint16_t *pixels,int width,int height,int str
+ 
+ static inline int16_t adc_to_s16(int delta)
+ {
+-    const int dz = 36, span = 350; /* ~10% deadzone, full 10-bit throw */
++    int dz = ctrl_cfg.deadzone * 350 / 100;
++    const int span = 350;
+     int mag = delta < 0 ? -delta : delta;
+     if (mag <= dz) return 0;
+     int scaled = ((mag - dz) * 32767) / (span - dz);
+@@ -936,8 +1023,9 @@ static inline int16_t adc_to_s16(int delta)
+ 
+ static void poll_adc_stick(int *ax_u, int *ax_d, int *ax_l, int *ax_r)
+ {
++    if (!adc_path[0]) return;
+     char buf[64];
+-    int fd = open(ADC_SYS, O_RDONLY);
++    int fd = open(adc_path, O_RDONLY);
+     if (fd < 0) return;
+     int n = (int)read(fd, buf, sizeof(buf) - 1);
+     close(fd);
+@@ -956,65 +1044,78 @@ static void poll_adc_stick(int *ax_u, int *ax_d, int *ax_l, int *ax_r)
+             adc_center[i] = (v[i] > 250 && v[i] < 780) ? v[i] : 515;
+         adc_ready = 1;
+     }
+-    /* True 16-bit proportional axes matching desktop calibration:
+-     * Left Stick = ax[2](X), ax[3](Y); Right Stick = ax[0](X), ax[1](Y); center - raw > 0 = Right/Down */
+-    int dx_l = adc_center[2] - v[2];
+-    int dy_l = adc_center[3] - v[3];
+-    int dx_r = adc_center[0] - v[0];
+-    int dy_r = adc_center[1] - v[1];
++    int dx_l = adc_sign[2] * (adc_center[2] - v[2]);
++    int dy_l = adc_sign[3] * (adc_center[3] - v[3]);
++    int dx_r = adc_sign[0] * (adc_center[0] - v[0]);
++    int dy_r = adc_sign[1] * (adc_center[1] - v[1]);
++    if (ctrl_cfg.invert_ry) dy_r = -dy_r;
+     analog[0][0] = adc_to_s16(dx_l);
+     analog[0][1] = adc_to_s16(dy_l);
+     analog[1][0] = adc_to_s16(dx_r);
+     analog[1][1] = adc_to_s16(dy_r);
+-    /* Mirror left stick to D-pad on digital systems (NES/MD/SNES/GBA/GB) or when Digital mode selected */
+-    int mirror_dpad = (!is_psx_core || !analog_mode);
++    int mirror_dpad = ctrl_cfg.stick_dpad == 1 || (ctrl_cfg.stick_dpad == 0 && (!is_psx_core || !analog_mode));
+     *ax_r = mirror_dpad && (dx_l > 140);
+     *ax_l = mirror_dpad && (dx_l < -140);
+     *ax_d = mirror_dpad && (dy_l > 140);
+     *ax_u = mirror_dpad && (dy_l < -140);
+ }
+ 
++static void apply_pad_bit(int rid, int v)
++{
++    if (rid >= RETRO_DEVICE_ID_JOYPAD_UP && rid <= RETRO_DEVICE_ID_JOYPAD_RIGHT)
++        dpad_held[rid - RETRO_DEVICE_ID_JOYPAD_UP] = v;
++    else if (rid >= 0 && rid < 16)
++        joy[rid] = v;
++}
++
+ static void input_poll(void)
+ {
+     if (test_frames) return;
+     static int ax_u = 0, ax_d = 0, ax_l = 0, ax_r = 0;
+     struct input_event ev[32];
+-    for (int i = 0; i < 8; i++) {
++    for (int i = 0; i < 16; i++) {
+         if (evfds[i] < 0) continue;
+         int n;
+         while ((n = read(evfds[i], ev, sizeof(ev))) > 0) {
+             for (int j = 0; j < n / (int)sizeof(ev[0]); j++) {
++                if (ev[j].type == EV_ABS) {
++                    if (ev[j].code == 16) { dpad_held[2] = ev[j].value < 0; dpad_held[3] = ev[j].value > 0; }
++                    else if (ev[j].code == 17) { dpad_held[0] = ev[j].value < 0; dpad_held[1] = ev[j].value > 0; }
++                    continue;
++                }
+                 if (ev[j].type != EV_KEY || ev[j].value == 2) continue;
+                 int c = ev[j].code, v = ev[j].value == 1;
+-                /* XGB35 physical layout (verified in xgb-keytest / desktop):
+-                 * Diamond: Right=352(RetroPad A), Bottom=158(RetroPad B), Top=308(RetroPad X), Left=139(RetroPad Y) */
+-                switch (c) {
+-                case 103: dpad_held[0] = v; break;
+-                case 108: dpad_held[1] = v; break;
+-                case 105: dpad_held[2] = v; break;
+-                case 106: dpad_held[3] = v; break;
+-                case 352: case 45: joy[RETRO_DEVICE_ID_JOYPAD_A] = v; break;
+-                case 158: case 44: joy[RETRO_DEVICE_ID_JOYPAD_B] = v; break;
+-                case 308: case 31: joy[RETRO_DEVICE_ID_JOYPAD_X] = v; break;
+-                case 139: case 30: joy[RETRO_DEVICE_ID_JOYPAD_Y] = v; break;
+-                case 314: case 54: joy[RETRO_DEVICE_ID_JOYPAD_SELECT] = v; break;
+-                case 315: case 28: joy[RETRO_DEVICE_ID_JOYPAD_START] = v; break;
+-                case 412: joy[RETRO_DEVICE_ID_JOYPAD_L] = v; break;
+-                case 407: joy[RETRO_DEVICE_ID_JOYPAD_R] = v; break;
+-                case 312:
+-                    if (v && joy[RETRO_DEVICE_ID_JOYPAD_SELECT]) {
+-                        stretch = (stretch + 1) % 3;
+-                        last_out_w = 0;
+-                    } else {
+-                        joy[RETRO_DEVICE_ID_JOYPAD_L2] = v;
++                if (c == 174 || c == 1 || c == 102 || c == 316) {
++                    if (v) menu_req = 1;
++                    continue;
++                }
++                if (v && c == 312 && ctrl_cfg.menu_combo != 2 && joy[RETRO_DEVICE_ID_JOYPAD_SELECT]) {
++                    stretch = (stretch + 1) % 3;
++                    last_out_w = 0;
++                    if (p_render_stretch) p_render_stretch(stretch);
++                    continue;
++                }
++                int matched = 0;
++                for (int b = 0; b < 16; b++) {
++                    int rid = pcsx_btn_defs[b].retro_id;
++                    if (ctrl_cfg.key_map[rid] == c || (pcsx_btn_defs[b].kbd_code && pcsx_btn_defs[b].kbd_code == c)) {
++                        apply_pad_bit(rid, v);
++                        matched = 1;
++                    }
++                }
++                if (!matched) {
++                    switch (c) {
++                    case 304: apply_pad_bit(RETRO_DEVICE_ID_JOYPAD_B, v); break;
++                    case 305: apply_pad_bit(RETRO_DEVICE_ID_JOYPAD_A, v); break;
++                    case 307: apply_pad_bit(RETRO_DEVICE_ID_JOYPAD_X, v); break;
++                    case 310: apply_pad_bit(RETRO_DEVICE_ID_JOYPAD_L, v); break;
++                    case 311: apply_pad_bit(RETRO_DEVICE_ID_JOYPAD_R, v); break;
+                     }
+-                    break;
+-                case 313: joy[RETRO_DEVICE_ID_JOYPAD_R2] = v; break;
+-                case 317: joy[RETRO_DEVICE_ID_JOYPAD_L3] = v; break;
+-                case 318: joy[RETRO_DEVICE_ID_JOYPAD_R3] = v; break;
+-                case 174: case 1: if (v) menu_req = 1; break;
+                 }
+-                if (joy[RETRO_DEVICE_ID_JOYPAD_SELECT] && joy[RETRO_DEVICE_ID_JOYPAD_START]) menu_req = 1;
++                if ((ctrl_cfg.menu_combo == 0 && joy[RETRO_DEVICE_ID_JOYPAD_SELECT] && joy[RETRO_DEVICE_ID_JOYPAD_START]) ||
++                    (ctrl_cfg.menu_combo == 1 && joy[RETRO_DEVICE_ID_JOYPAD_L3] && joy[RETRO_DEVICE_ID_JOYPAD_R3]) ||
++                    (ctrl_cfg.menu_combo == 2 && joy[RETRO_DEVICE_ID_JOYPAD_SELECT] && joy[RETRO_DEVICE_ID_JOYPAD_L2]))
++                    menu_req = 1;
+             }
+         }
+     }
+@@ -1055,8 +1156,15 @@ static void apply_controller_mode(void)
+ 
+ static void save_ui_cfg(void)
+ {
+-    FILE *f = fopen("/mnt/sd/onion/xgbretro.cfg", "w");
+-    if (!f) return;
++    char p[128];
++    snprintf(p, sizeof(p), "%s/xgbretro.cfg", onion_dir);
++    FILE *f = fopen(p, "w");
++    if (f) {
++        unlink("/tmp/pcsx-ui.cfg");
++    } else {
++        f = fopen("/tmp/pcsx-ui.cfg", "w");
++        if (!f) return;
++    }
+     fprintf(f, "stretch=%d\nslot=%d\nanalog=%d\n", stretch, save_slot, analog_mode);
+     fclose(f);
+ }
+@@ -1219,7 +1327,7 @@ static int cpu_effective_khz(void) { return cpu_khz > 0 ? cpu_khz : cur_sys->cpu
+ /* CPU choice is remembered per system: /mnt/sd/onion/xgbretro-<FOLDER>.cfg, "cpu=<kHz>" (0 = auto). */
+ static void sys_cfg_path(char *out, size_t n)
+ {
+-    snprintf(out, n, "/mnt/sd/onion/xgbretro-%s.cfg", *cur_sys->folder ? cur_sys->folder : "OTHER");
++    snprintf(out, n, "%s/xgbretro-%s.cfg", onion_dir, *cur_sys->folder ? cur_sys->folder : "OTHER");
+ }
+ 
+ static void load_sys_cfg(void)
+@@ -1274,6 +1382,65 @@ static int menu_vol_rw(int set_vol)
+     return cached_vol;
+ }
+ 
++#include "pcsx-menu-ui.h"
++
++static int fps60_patched_mode = -1;
++static char fps60_last_serial[16] = "";
++static const char *find_psx_serial(const uint8_t *ram, size_t sz, char out[16])
++{
++    static const char * const ids[] = { "SLUS-00707", "SLUS_007.07", "SLES-00477", "SLES_004.77", "SLUS-00433", "SLUS_004.33" };
++    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
++        if (memmem(ram, sz, ids[i], strlen(ids[i]))) {
++            snprintf(out, 16, "%s", ids[i]);
++            return out;
++        }
++    }
++    return NULL;
++}
++
++static void boost_psx_clock_if_below(int min_pct)
++{
++    if (getenv("PCSX_PSXCLOCK") && *getenv("PCSX_PSXCLOCK")) return;
++    int cur = atoi(get_opt_val("pcsx_rearmed_psxclock", "100"));
++    if (cur < min_pct) {
++        char buf[16];
++        snprintf(buf, sizeof(buf), "%d", min_pct);
++        set_opt_default("pcsx_rearmed_psxclock", buf);
++        core_vars_dirty = true;
++    }
++}
++
++static void apply_fps60_patches(int force)
++{
++    if (!p_get_mem_data || !p_get_mem_size || !p_cheat_set) return;
++    const uint8_t *ram = (const uint8_t *)p_get_mem_data(2);
++    size_t sz = p_get_mem_size(2);
++    if (!ram || sz < 0x100000) return;
++    char serial[16] = "";
++    if (!find_psx_serial(ram, sz, serial)) return;
++    if (!force && fps60_patched_mode == (sgx_cfg.fps60 ? 1 : 0) && strcmp(fps60_last_serial, serial) == 0) return;
++    bool on = (sgx_cfg.fps60 != 0);
++    int applied = 0;
++    if (!strncmp(serial, "SLUS-00707", 10) || !strncmp(serial, "SLUS_007.07", 11)) {
++        p_cheat_set(0, on, "D00A8FF0 0002+300A8FF0 0001");
++        if (on) boost_psx_clock_if_below(250);
++        applied = 1;
++    } else if (!strncmp(serial, "SLES-00477", 10) || !strncmp(serial, "SLES_004.77", 11)) {
++        p_cheat_set(0, on, "D00C62E0 0002+300C62E0 0001");
++        if (on) boost_psx_clock_if_below(150);
++        applied = 1;
++    } else if (!strncmp(serial, "SLUS-00433", 10) || !strncmp(serial, "SLUS_004.33", 11)) {
++        if (on) boost_psx_clock_if_below(150);
++        applied = 1;
++    }
++    if (applied) {
++        fps60_patched_mode = on ? 1 : 0;
++        snprintf(fps60_last_serial, sizeof(fps60_last_serial), "%s", serial);
++        fprintf(stderr, "PCSX_FPS60_PATCH serial=%s enabled=%d clock=%s\n", serial, on ? 1 : 0, get_opt_val("pcsx_rearmed_psxclock", "100"));
++    }
++}
++
++
+ static inline void lcd_px(int x, int y, uint16_t c)
+ {
+     if ((unsigned)x < 480U && (unsigned)y < 320U)
+@@ -1317,170 +1490,7 @@ static void lcd_text(int x, int y, const char *s, uint16_t fg)
+ 
+ static void run_quick_menu(void)
+ {
+-    if (fb_xres != 320 || fb_yres != 480 || rotation != 1) { quit_flag = 1; return; }
+-    openatm_lcd_close(&lcd_de);
+-    /* Draw menu directly onto the currently displayed page */
+-    struct fb_var_screeninfo displayed;
+-    if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &displayed) ||
+-        displayed.yoffset % fb_yres || displayed.yoffset / fb_yres >= (unsigned)fb_pages)
+-        return;
+-    unsigned vis_page = displayed.yoffset / fb_yres;
+-    draw_fb = fb_mem + (size_t)vis_page * (size_t)fb_yres * (size_t)fb_stride16;
+-    /* Dim current game frame on LCD as crisp translucent backdrop */
+-    for (int Y = 0; Y < 320; Y++) {
+-        int fb_x = fb_xres - 1 - Y;
+-        for (int X = 0; X < 480; X++) {
+-            uint16_t c = draw_fb[X * fb_stride16 + fb_x];
+-            draw_fb[X * fb_stride16 + fb_x] = (uint16_t)((c >> 1) & 0x7BEFU);
+-        }
+-    }
+-
+-    int sel = 0;
+-    const int n_items = 9;
+-    int vol = menu_vol_rw(-1);
+-    char msg[64] = "A: выбрать   </>: менять   B: в игру";
+-    int dirty = 1;
+-    const struct sys_profile *S = cur_sys;
+-
+-    /* Drain any held keys so menu opens cleanly */
+-    usleep(120000);
+-    struct input_event ev[32];
+-    for (int i = 0; i < 8; i++) if (evfds[i] >= 0) while (read(evfds[i], ev, sizeof(ev)) > 0) {}
+-
+-    while (!quit_flag) {
+-        if (dirty) {
+-            dirty = 0;
+-            int bx = 48, by = 10, bw = 384, bh = 300;
+-            lcd_rect(bx, by, bw, bh, S->bg);
+-            /* System-coloured frame + header with the console's own button colours */
+-            lcd_rect(bx, by, bw, 2, S->accent);
+-            lcd_rect(bx, by + bh - 2, bw, 2, S->accent);
+-            lcd_rect(bx, by, 2, bh, S->accent);
+-            lcd_rect(bx + bw - 2, by, 2, bh, S->accent);
+-            lcd_rect(bx + 2, by + 2, bw - 4, 38, S->header);
+-            lcd_rect(bx + 2, by + 40, bw - 4, 2, S->accent);
+-            lcd_text(bx + 14, by + 5, S->title, 0xFFFF);
+-            lcd_text(bx + 14, by + 22, S->subtitle, S->accent);
+-            for (int d = 0; d < 4; d++) {
+-                int cx = bx + bw - 70 + d * 15, cy = by + 14;
+-                lcd_rect(cx, cy, 10, 10, S->dots[d]);
+-            }
+-
+-            static const char *scale_names[3] = { "Sharp 4:3", "Пиксель 1:1", "Весь экран" };
+-            char cpu_txt[40];
+-            int eff = cpu_effective_khz() / 1000;
+-            if (cpu_khz <= 0)
+-                snprintf(cpu_txt, sizeof cpu_txt, "Авто (%d МГц)", eff);
+-            else
+-                snprintf(cpu_txt, sizeof cpu_txt, "%d МГц%s", eff,
+-                         cpu_khz == S->cpu_khz ? " *" : "");
+-            char rows[9][72];
+-            int has_st = state_exists(save_slot);
+-            snprintf(rows[0], sizeof(rows[0]), "Продолжить игру");
+-            snprintf(rows[1], sizeof(rows[1]), "Сохранить: слот %d %s", save_slot, has_st ? "[*]" : "[ ]");
+-            snprintf(rows[2], sizeof(rows[2]), "Загрузить: слот %d %s", save_slot, has_st ? "[*]" : "[нет]");
+-            snprintf(rows[3], sizeof(rows[3]), "Экран:   < %s >", scale_names[stretch % 3]);
+-            snprintf(rows[4], sizeof(rows[4]), "Стики:   < %s >", analog_mode ? "Аналог (DualShock)" : "Крестовина");
+-            snprintf(rows[5], sizeof(rows[5]), "CPU:     < %s >", cpu_txt);
+-            snprintf(rows[6], sizeof(rows[6]), "Громкость: < %d%% >", (vol * 100 + 20) / 40);
+-            snprintf(rows[7], sizeof(rows[7]), "Сбросить игру");
+-            snprintf(rows[8], sizeof(rows[8]), "Сохранить и выйти");
+-
+-            for (int i = 0; i < n_items; i++) {
+-                int ry = by + 48 + i * 25;
+-                if (i == sel) {
+-                    lcd_rect(bx + 10, ry - 2, bw - 20, 22, S->sel);
+-                    lcd_rect(bx + 10, ry - 2, 4, 22, S->accent);
+-                    lcd_text(bx + 22, ry + 1, rows[i], 0xFFFF);
+-                } else {
+-                    lcd_text(bx + 22, ry + 1, rows[i], 0xC618);
+-                }
+-            }
+-            lcd_rect(bx + 2, by + bh - 24, bw - 4, 22, S->header);
+-            lcd_text(bx + 12, by + bh - 21, msg, 0xFFFF);
+-        }
+-
+-        usleep(16000);
+-        for (int i = 0; i < 8; i++) {
+-            if (evfds[i] < 0) continue;
+-            int n;
+-            while ((n = read(evfds[i], ev, sizeof(ev))) > 0) {
+-                for (int j = 0; j < n / (int)sizeof(ev[0]); j++) {
+-                    if (ev[j].type != EV_KEY || ev[j].value != 1) continue;
+-                    int c = ev[j].code;
+-                    if (c == 103) { sel = (sel + n_items - 1) % n_items; dirty = 1; }
+-                    else if (c == 108) { sel = (sel + 1) % n_items; dirty = 1; }
+-                    else if (c == 105 || c == 106) {
+-                        int d = (c == 106) ? 1 : -1;
+-                        if (sel == 1 || sel == 2) {
+-                            save_slot = (save_slot + 10 + d) % 10;
+-                            save_ui_cfg();
+-                            snprintf(msg, sizeof(msg), "Выбран слот %d", save_slot);
+-                        } else if (sel == 3) {
+-                            stretch = (stretch + 3 + d) % 3;
+-                            save_ui_cfg();
+-                            snprintf(msg, sizeof(msg), "Режим экрана сохранён");
+-                        } else if (sel == 4) {
+-                            analog_mode = !analog_mode;
+-                            apply_controller_mode();
+-                            save_ui_cfg();
+-                            snprintf(msg, sizeof(msg), analog_mode ? "Аналоговые стики ВКЛ" : "Режим крестовины ВКЛ");
+-                        } else if (sel == 5) {
+-                            int i = cpu_step_index();
+-                            cpu_khz = cpu_steps_khz[(i + CPU_STEPS + d) % CPU_STEPS];
+-                            cpu_apply(cpu_effective_khz());
+-                            save_sys_cfg();
+-                            snprintf(msg, sizeof(msg), "CPU %d МГц (рек. %d)",
+-                                     cpu_effective_khz() / 1000, S->cpu_khz / 1000);
+-                        } else if (sel == 6) {
+-                            vol += d * 2;
+-                            if (vol < 0) vol = 0;
+-                            if (vol > 40) vol = 40;
+-                            menu_vol_rw(vol);
+-                        }
+-                        dirty = 1;
+-                    } else if (c == 352 || c == 174 || c == 1) {
+-                        goto resume_game;
+-                    } else if (c == 158 || c == 315 || c == 28) {
+-                        if (sel == 0) goto resume_game;
+-                        if (sel == 1) {
+-                            if (state_io(1, save_slot)) snprintf(msg, sizeof(msg), "Сохранено в слот %d!", save_slot);
+-                            else snprintf(msg, sizeof(msg), "Ошибка сохранения слота");
+-                            dirty = 1;
+-                        } else if (sel == 2) {
+-                            if (state_io(0, save_slot)) goto resume_game;
+-                            snprintf(msg, sizeof(msg), "Слот %d пуст или повреждён", save_slot);
+-                            dirty = 1;
+-                        } else if (sel == 3) {
+-                            stretch = (stretch + 1) % 3; save_ui_cfg(); dirty = 1;
+-                        } else if (sel == 4) {
+-                            analog_mode = !analog_mode; apply_controller_mode(); save_ui_cfg(); dirty = 1;
+-                        } else if (sel == 5) {
+-                            int i = cpu_step_index();
+-                            cpu_khz = cpu_steps_khz[(i + 1) % CPU_STEPS];
+-                            cpu_apply(cpu_effective_khz());
+-                            save_sys_cfg();
+-                            dirty = 1;
+-                        } else if (sel == 7) {
+-                            if (p_reset) p_reset();
+-                            goto resume_game;
+-                        } else if (sel == 8) {
+-                            sram_io(1);
+-                            quit_flag = 1;
+-                            goto resume_game;
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-    }
+-
+-resume_game:
+-    memset(joy, 0, sizeof(joy));
+-    memset(dpad_held, 0, sizeof(dpad_held));
+-    menu_req = 0;
+-    last_out_w = 0; /* force full clean redraw on next game frame */
+-    if (pcm_fd >= 0) ioctl(pcm_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
++    pcsx_run_menu_ui(PAGE_MAIN);
+ }
+ 
+ struct tick_timing {
+@@ -1538,8 +1548,10 @@ int main(int argc, char **argv)
+         bench_frames = (unsigned)parsed;
+     }
+     bool test_gles = test_frames && getenv("PCSX_TEST_GLES");
+-    hardware_gpu = (!test_frames || test_gles) && getenv("PCSX_GPU_PLUGIN");
++    picker_only = !test_frames && !bench_frames && (argc == 2 || (argc >= 3 && !strcmp(argv[2], "--picker")));
++    hardware_gpu = !picker_only && (!test_frames || test_gles) && getenv("PCSX_GPU_PLUGIN");
+     software_lcd = bench_frames && !test_frames && getenv("PCSX_SOFTWARE_LCD");
++    software_interactive = !picker_only && !test_frames && !bench_frames && !hardware_gpu && getenv("PCSX_SOFTWARE_INTERACTIVE");
+     if (software_lcd && hardware_gpu) return 2;
+     paced_audio = hardware_gpu || software_lcd;
+     int saved_volume = -1;
+@@ -1653,6 +1665,10 @@ int main(int argc, char **argv)
+     p_get_mem_data   = dlsym(dl, "retro_get_memory_data");
+     p_get_mem_size   = dlsym(dl, "retro_get_memory_size");
+     p_set_ctrl_dev   = dlsym(dl, "retro_set_controller_port_device");
++    p_cheat_reset    = dlsym(dl, "retro_cheat_reset");
++    p_cheat_set      = dlsym(dl, "retro_cheat_set");
++    pcsx_sgx_cfg_defaults(&sgx_cfg);
++    pcsx_ctrl_cfg_defaults(&ctrl_cfg);
+     is_psx_core      = (strstr(argv[1], "pcsx") != NULL);
+ 
+     size_t framebuffer_bytes = 0;
+@@ -1660,7 +1676,7 @@ int main(int argc, char **argv)
+         const char *path = getenv("OPENATM_PORT_FB");
+         const char *orientation = getenv("OPENATM_PORT_ROTATION");
+         if (orientation && !strcmp(orientation, "cw")) rotation = 1;
+-        if (orientation && !strcmp(orientation, "ccw")) rotation = -1;
++        else if (orientation && !strcmp(orientation, "ccw")) rotation = -1;
+         fb_fd = open(path ? path : "/dev/fb0", O_RDWR | O_CLOEXEC);
+         if (fb_fd < 0) { perror("fb"); return 1; }
+         struct fb_fix_screeninfo f;
+@@ -1670,6 +1686,7 @@ int main(int argc, char **argv)
+         }
+         fb_xres = fb_var.xres;
+         fb_yres = fb_var.yres;
++        if (!orientation) rotation = (fb_xres == 480 && fb_yres == 800) ? -1 : (fb_xres == 320 && fb_yres == 480) ? 1 : 0;
+         if (!fb_xres || !fb_yres || fb_var.bits_per_pixel != 16 ||
+             f.line_length < (unsigned)fb_xres * 2 || f.line_length % 2) {
+             fputs("PCSX SGX requires an RGB565 framebuffer\n", stderr);
+@@ -1696,26 +1713,45 @@ int main(int argc, char **argv)
+             size_t page_bytes = (size_t)fb_stride16 * fb_yres * 2;
+             for (unsigned page = 0; page < (unsigned)fb_pages; ++page)
+                 if (page != original_page) memset((char *)fb_mem + page * page_bytes, 0, page_bytes);
+-        } else if (!hardware_gpu) {
++        } else if (!picker_only && !software_interactive && !hardware_gpu) {
+             sgx = pcsx_sgx_open(fb_fd, rotation ? fb_yres : fb_xres,
+                                 rotation ? fb_xres : fb_yres, rotation);
+             if (!sgx) return 1;
+         }
+ 
+-        for (int i = 0; i < 8; i++) {
++        int adc_ev = pcsx_adc_find(adc_path, 17);
++        if (adc_ev >= 0) {
++            pcsx_adc_enable(adc_ev);
++            pcsx_adc_polarities(adc_ev, adc_sign);
++        } else {
++            adc_path[0] = '\0';
++        }
++        for (int i = 0; i < 16; i++) {
+             char p[32], name[64] = "";
+             snprintf(p, sizeof(p), "/dev/input/event%d", i);
+             int efd = open(p, O_RDONLY | O_NONBLOCK);
+             if (efd < 0) continue;
+             ioctl(efd, EVIOCGNAME(sizeof(name)), name);
+             if (strstr(name, "onoff")) { close(efd); continue; }
++            ev_mono[i] = 0;
++#ifdef EVIOCSCLOCKID
++            { int clkid = CLOCK_MONOTONIC; ev_mono[i] = (ioctl(efd, EVIOCSCLOCKID, &clkid) == 0); }
++#endif
+             evfds[i] = efd;
+         }
+-        detect_system(argv[1], argc >= 3 ? argv[2] : NULL);
++        detect_system(argv[1], !picker_only && argc >= 3 ? argv[2] : NULL);
+         if (!bench_frames || !getenv("PCSX_TEST_DIRECTORY")) {
+             init_dirs_and_opts();
+             load_sys_cfg();
+         }
++        if (picker_only) {
++            exit_status = 0;
++            pcsx_run_menu_ui(PAGE_GAMES);
++            munmap(fb_mem, framebuffer_bytes);
++            close(fb_fd);
++            for (int i = 0; i < 16; i++) if (evfds[i] >= 0) close(evfds[i]);
++            return exit_status;
++        }
+     }
+     if (test_frames || (bench_frames && getenv("PCSX_TEST_DIRECTORY"))) {
+         const char *scratch = getenv("PCSX_TEST_DIRECTORY");
+@@ -1731,6 +1767,10 @@ int main(int argc, char **argv)
+         set_opt_default("pcsx_rearmed_drc_thread", test_gles ? "disabled" : "enabled");
+         set_opt_default("pcsx_rearmed_frameskip_type", "disabled");
+     }
++    { const char *f60 = getenv("PCSX_FPS60"); if (f60 && *f60) sgx_cfg.fps60 = (atoi(f60) != 0); }
++    if (sgx_cfg.fps60) boost_psx_clock_if_below(100);
++    { const char *ck = getenv("PCSX_PSXCLOCK"); if (ck && *ck) set_opt_default("pcsx_rearmed_psxclock", ck); }
++    { const char *rg = getenv("PCSX_REGION"); if (rg && *rg) set_opt_default("pcsx_rearmed_region", rg); }
+     retro_set_environment(env_cb);
+     retro_init();
+     retro_set_video_refresh(video_cb);
+@@ -1744,6 +1783,7 @@ int main(int argc, char **argv)
+     struct retro_game_info gi = { 0 };
+     void *rom_buf = NULL;
+     if (argc >= 3 && argv[2][0]) {
++        snprintf(current_rom_path, sizeof(current_rom_path), "%s", argv[2]);
+         init_rom_stem(argv[2]);
+         gi.path = argv[2];
+         if (!si.need_fullpath) {
+@@ -1762,14 +1802,20 @@ int main(int argc, char **argv)
+     }
+     if (!loaded) { fprintf(stderr, "retro_load_game failed\n"); goto cleanup; }
+     apply_controller_mode();
++    resolve_sgx_overlay_syms();
++    if (!test_frames && !bench_frames) {
++        if (p_render_stretch) p_render_stretch(stretch);
++        if (p_render_monitor) p_render_monitor(sgx_cfg.monitor);
++    }
+     if (!test_frames) sram_io(0); /* auto-load battery/memory-card SRAM save */
+     if (state_load && !test_state_io(state_load, false)) goto cleanup;
++    if (state_load) apply_fps60_patches(1);
+     exit_status = 0;
+ 
+     struct retro_system_av_info av = { 0 };
+     retro_get_system_av_info(&av);
+     double fps = av.timing.fps > 10.0 ? av.timing.fps : 60.0;
+-    bool uncap = bench_frames && getenv("PCSX_UNCAP");
++    uncap = (bench_frames || !test_frames) && getenv("PCSX_UNCAP") != NULL;
+     const char *vol_env = getenv("PCSX_VOLUME");
+     if (vol_env && *vol_env) {
+         saved_volume = pcsx_mixer_volume(-1);
+@@ -1799,13 +1845,11 @@ int main(int argc, char **argv)
+         uint64_t audio_start = timing_active ? pcsx_time_us() : 0;
+         if (paced_audio && !pump.active && pcm_queue.pending) alsa_flush_queue();
+         if (audio_buf_cb && pcm_fd >= 0 && hw_buf_frames > 0) {
+-            snd_pcm_sframes_t del = 0;
+-            unsigned occ = 50;
+-            if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_DELAY, &del) == 0 && del >= 0) {
+-                occ = (unsigned)((del * 100) / (snd_pcm_sframes_t)hw_buf_frames);
+-                if (occ > 100) occ = 100;
+-            }
+-            audio_buf_cb(true, occ, occ < 25);
++            unsigned total = audio_submitted ? last_audio_total : (unsigned)(hw_buf_frames * 75u / 100u);
++            unsigned ref = hw_buf_frames >= 6144 ? (unsigned)hw_buf_frames : (unsigned)(hw_buf_frames + hw_buf_frames / 2);
++            unsigned occ = ref ? (total * 100u) / ref : 50u;
++            if (occ > 100u) occ = 100u;
++            audio_buf_cb(true, occ, occ < 35u);
+         }
+         if (audio_start) timing.audio_before = pcsx_time_us() - audio_start;
+         frame_audio_frames = 0;
+@@ -1831,6 +1875,7 @@ int main(int argc, char **argv)
+         }
+         if (stretch_audio) finish_audio_tick();
+         ++ticks;
++        if (ticks == 60 || ticks == 180 || ticks == 360) apply_fps60_patches(0);
+         if (ticks == save_state_tick && !test_state_io(state_save, true)) {
+             exit_status = 1;
+             break;
+@@ -1868,8 +1913,58 @@ int main(int argc, char **argv)
+             continue;
+         }
+         if (sample_qn) { audio_batch_cb(sample_q, sample_qn); sample_qn = 0; }
+-        /* When ALSA is active, blocking WRITEI_FRAMES paces to the DAC crystal with zero drift/XRUNs */
+-        if (!uncap && (paced_audio || pcm_fd < 0 || frame_audio_frames == 0)) {
++        if (!uncap && !bench_frames && !test_frames && paced_audio && pcm_fd >= 0 && hw_buf_frames > 0 && hw_rate > 0) {
++            uint64_t tick_ns = (frame_audio_frames > 0 && core_rate > 0)
++                ? (uint64_t)frame_audio_frames * 1000000000ULL / core_rate
++                : (uint64_t)frame_ns;
++            if (tick_ns < 12000000ULL) tick_ns = 12000000ULL;
++            if (tick_ns > 25000000ULL) tick_ns = 25000000ULL;
++            unsigned total = (stretch_audio && !delay_errors) ? last_audio_total : audio_buffered_frames();
++            last_audio_total = total;
++            unsigned target = hw_buf_frames >= 6144 ? (unsigned)(hw_buf_frames * 75 / 100) : (unsigned)(hw_buf_frames + hw_buf_frames / 2);
++            unsigned lo = hw_buf_frames >= 6144 ? (unsigned)(hw_buf_frames * 62 / 100) : (unsigned)hw_buf_frames;
++            unsigned hi = hw_buf_frames >= 6144 ? (unsigned)(hw_buf_frames * 88 / 100) : (unsigned)(hw_buf_frames + hw_buf_frames * 3 / 4);
++            if (total > hi) {
++                uint64_t excess_ns = (uint64_t)(total - target) * 1000000000ULL / hw_rate;
++                if (excess_ns > 25000000ULL) excess_ns = 25000000ULL;
++                uint64_t s0 = profile ? pcsx_time_us() : 0;
++                struct timespec ts = { .tv_sec = (time_t)(excess_ns / 1000000000ULL), .tv_nsec = (long)(excess_ns % 1000000000ULL) };
++                nanosleep(&ts, NULL);
++                if (profile && s0) {
++                    uint64_t slept = pcsx_time_us() - s0;
++                    pacing_sleep_us += slept;
++                    if (timing_active) timing.sleep = slept;
++                }
++                clock_gettime(CLOCK_MONOTONIC, &next_ts);
++            } else if (total < lo) {
++                ++late_ticks;
++                clock_gettime(CLOCK_MONOTONIC, &next_ts);
++            } else {
++                int64_t err = (int64_t)total - (int64_t)target;
++                int64_t span = (int64_t)(hw_buf_frames / 2);
++                int64_t nudge = span > 0 ? (err * 1500000LL) / span : 0;
++                if (nudge > 1500000LL) nudge = 1500000LL;
++                if (nudge < -1500000LL) nudge = -1500000LL;
++                uint64_t deadline = (uint64_t)next_ts.tv_sec * 1000000000ULL + (uint64_t)next_ts.tv_nsec + (uint64_t)((int64_t)tick_ns + nudge);
++                struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
++                uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
++                if (now_ns < deadline) {
++                    next_ts.tv_sec = (time_t)(deadline / 1000000000ULL);
++                    next_ts.tv_nsec = (long)(deadline % 1000000000ULL);
++                    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_ts, NULL);
++                    if (profile) {
++                        uint64_t slept = pcsx_time_us() - (now_ns / 1000ULL);
++                        pacing_sleep_us += slept;
++                        if (timing_active) timing.sleep = slept;
++                    }
++                } else {
++                    ++late_ticks;
++                    deadline = pcsx_limit_frame_debt(deadline, now_ns, tick_ns);
++                    next_ts.tv_sec = (time_t)(deadline / 1000000000ULL);
++                    next_ts.tv_nsec = (long)(deadline % 1000000000ULL);
++                }
++            }
++        } else if (!uncap && (paced_audio || pcm_fd < 0 || frame_audio_frames == 0)) {
+             next_ts.tv_nsec += frame_ns;
+             while (next_ts.tv_nsec >= 1000000000L) { next_ts.tv_sec++; next_ts.tv_nsec -= 1000000000L; }
+             struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+@@ -1906,10 +2001,11 @@ int main(int argc, char **argv)
+             fprintf(stderr, "PCSX_STRETCH source=%u extra=%u calls=%u delay_errors=%u core_rate=%u\n",
+                     source_samples, stretched, stretch_calls, delay_errors, core_rate);
+         fprintf(stderr, "PCSX_AUDIO pcm=%d rate=%u buffer_frames=%lu xruns=%u dropped=%llu eagain=%u pending=%zu "
+-                        "submitted=%llu starts=%u stall_state=%d status_error=%d\n",
++                        "submitted=%llu starts=%u stall_state=%d status_error=%d ptr_glitches=%u peak=%u\n",
+                 pcm_fd >= 0, hw_rate, (unsigned long)hw_buf_frames, audio_xruns,
+                 (unsigned long long)dropped_audio, audio_would_block, pcm_queue.pending,
+-                (unsigned long long)audio_submitted, audio_starts, audio_stall_state, audio_status_error);
++                (unsigned long long)audio_submitted, audio_starts, audio_stall_state, audio_status_error,
++                alsa_delay_tr.glitches, (unsigned)audio_peak_abs);
+         fprintf(stderr, "PCSX_PACE sleep_us=%llu late_ticks=%u\n",
+                 (unsigned long long)pacing_sleep_us, late_ticks);
+         fprintf(stderr, "PCSX_PCM_POINTERS samples=%u moves=%u first_hw=%lu last_hw=%lu appl=%lu\n",
+@@ -1926,7 +2022,7 @@ int main(int argc, char **argv)
+     }
+     if (test_frames) {
+         if (ticks != test_frames || (!hardware_gpu && !video_frames)) exit_status = 1;
+-    } else if (!bench_frames) {
++    } else if (!bench_frames && exit_status == 0) {
+         sram_io(1); /* auto-save battery/memory-card SRAM on exit */
+     }
+     retro_unload_game();
+@@ -1946,6 +2042,6 @@ cleanup:
+         munmap(fb_mem, framebuffer_bytes);
+         close(fb_fd);
+     }
+-    for (int i = 0; i < 8; i++) if (evfds[i] >= 0) close(evfds[i]);
++    for (int i = 0; i < 16; i++) if (evfds[i] >= 0) close(evfds[i]);
+     return exit_status;
+ }

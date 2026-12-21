@@ -1,0 +1,136 @@
+--- a/audio/drivers/alsa.c
++++ b/audio/drivers/alsa.c
+@@ -26,6 +26,7 @@
+  * this file, under HAVE_TINYALSA, and its includes are its own: a
+  * build with only HAVE_TINYALSA never sees an alsa-lib header. */
+ 
++#include <inttypes.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -400,10 +401,11 @@
+     * still holds, it is what the device has consumed. */
+    uint64_t frames_written;
+    uint64_t presentation_epoch, presentation_first;
+-   /* Xruns the device reported on the write path: -EPIPE is the
+-    * device having run out of audio, which -EINTR and -ESTRPIPE
+-    * beside it are not. */
++   /* ALSA reports an underrun as -EPIPE. */
+    retro_atomic_size_t underruns;
++   snd_pcm_sframes_t stalled_avail;
++   unsigned stalled_waits;
++   unsigned restarts;
+    /* Where the outstanding lend sits in the device's buffer. */
+    snd_pcm_uframes_t lend_off;
+    void *lend_region;
+@@ -468,6 +470,9 @@
+ 
+ static int alsa_recover(alsa_t *alsa, int err)
+ {
++   alsa->stalled_waits = 0;
++   if (err == -EPIPE)
++      retro_atomic_fetch_add_size(&alsa->underruns, 1);
+    retro_atomic_store_release_int(&alsa->clk_rebase, 1);
+    if (err != -EINTR) alsa_presentation_reset(alsa);
+    return snd_pcm_recover(alsa->pcm, err, 1);
+@@ -611,8 +616,6 @@
+ 
+          if (frames == -EPIPE || frames == -EINTR || frames == -ESTRPIPE)
+          {
+-            if (frames == -EPIPE)
+-               retro_atomic_fetch_add_size(&alsa->underruns, 1);
+             if (alsa_recover(alsa, (int)frames) < 0)
+                return -1;
+ 
+@@ -651,8 +654,6 @@
+ 
+          if (frames == -EPIPE || frames == -EINTR || frames == -ESTRPIPE)
+          {
+-            if (frames == -EPIPE)
+-               retro_atomic_fetch_add_size(&alsa->underruns, 1);
+             if (alsa_recover(alsa, (int)frames) < 0)
+                return -1;
+             break;
+@@ -732,6 +733,10 @@
+ 
+    if (alsa)
+    {
++      if (getenv("OPENATM_N64_TEST_REPLAY") && alsa->frames_written)
++         RARCH_LOG("N64_ALSA_SUMMARY frames=%" PRIu64 " underruns=%zu restarts=%u\n",
++               alsa->frames_written, retro_atomic_load_acquire_size(&alsa->underruns),
++               alsa->restarts);
+       /* What the device clock was doing, against the rate this driver
+        * asked for. Logged, not acted on: until these have been read
+        * off a range of hardware they are measurements, and a clock
+@@ -779,6 +784,38 @@
+  * bounded waits before it hands the pass back to the caller. */
+ #define ALSA_WAIT_WRITABLE_LAPS 8
+ 
++static bool alsa_restart_stalled(alsa_t *alsa, snd_pcm_sframes_t avail)
++{
++   int rc;
++   if (alsa->is_paused || snd_pcm_state(alsa->pcm) != SND_PCM_STATE_RUNNING)
++   {
++      alsa->stalled_waits = 0;
++      return false;
++   }
++   if (alsa->stalled_avail != avail)
++      alsa->stalled_waits = 0;
++   alsa->stalled_avail = avail;
++   /* Wait for four polls with no pointer movement before discarding PCM. */
++   if (++alsa->stalled_waits < 4)
++      return false;
++   alsa->stalled_waits = 0;
++   rc = snd_pcm_drop(alsa->pcm);
++   if (rc >= 0)
++      rc = snd_pcm_prepare(alsa->pcm);
++   if (rc < 0)
++   {
++      RARCH_WARN("[ALSA] Stalled playback restart failed: %s.\n", snd_strerror(rc));
++      return false;
++   }
++   alsa_presentation_reset(alsa);
++   retro_atomic_store_release_int(&alsa->clk_rebase, 1);
++   ++alsa->restarts;
++   if (getenv("OPENATM_N64_TEST_REPLAY"))
++      RARCH_LOG("N64_ALSA_RESTART frames=%" PRIu64 " avail=%ld\n",
++            alsa->frames_written, (long)avail);
++   return true;
++}
++
+ /* Sleep in snd_pcm_wait() until at least len bytes fit, capped at one
+  * period: the wait wakes at period granularity (avail_min), and the
+  * write's own loop takes care of the rest as it frees. A prepared but
+@@ -825,7 +862,10 @@
+       if (avail < 0)
+          return 0;
+       if (avail >= want)
++      {
++         alsa->stalled_waits = 0;
+          return FRAMES_TO_BYTES(avail, alsa->stream_info.frame_bits);
++      }
+ 
+       if (snd_pcm_state(alsa->pcm) == SND_PCM_STATE_PREPARED)
+       {
+@@ -841,7 +881,12 @@
+ 
+       rc = snd_pcm_wait(alsa->pcm, timeout_ms);
+       if (rc == 0)
++      {
++         if (alsa_restart_stalled(alsa, avail) && --laps >= 0)
++            continue;
+          return 0;
++      }
++      alsa->stalled_waits = 0;
+       if (rc == -EPIPE || rc == -ESTRPIPE || rc == -EINTR)
+       {
+          if (alsa_recover(alsa, rc) < 0)
+@@ -1134,8 +1179,6 @@
+    c = snd_pcm_mmap_commit(alsa->pcm, alsa->lend_off, len / fb);
+    if (c < 0)
+    {
+-      if (c == -EPIPE)
+-         retro_atomic_fetch_add_size(&alsa->underruns, 1);
+       alsa_recover(alsa, (int)c);
+       return 0;
+    }

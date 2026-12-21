@@ -1,0 +1,13 @@
+diff --git a/desmume/src/utils/arm_arm/arm_gen.cpp b/desmume/src/utils/arm_arm/arm_gen.cpp
+--- a/desmume/src/utils/arm_arm/arm_gen.cpp
++++ b/desmume/src/utils/arm_arm/arm_gen.cpp
+@@ -211,5 +211,8 @@ void code_pool::alu_op(AG_ALU_OP op, reg_t rd, reg_t rn,
+                        const alu2& arg, AG_COND cond)
+ {
+    assert(op < OPINVALID);
+-   insert_instruction( (op << 20) | (rn << 16) | (rd << 12) | arg.encoding, cond );
++   // ARMv7 reserves the unused register fields in these encodings as zero.
++   const uint32_t src = (op == MOV || op == MOVS || op == MVN || op == MVNS) ? 0u : (uint32_t)rn;
++   const uint32_t dst = (op == TST || op == TEQ || op == CMP || op == CMN) ? 0u : (uint32_t)rd;
++   insert_instruction( (op << 20) | (src << 16) | (dst << 12) | arg.encoding, cond );
+ }

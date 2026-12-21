@@ -1,0 +1,100 @@
+diff --git a/GLideN64/src/BufferCopy/ColorBufferToRDRAM.cpp b/GLideN64/src/BufferCopy/ColorBufferToRDRAM.cpp
+index 66c8f62..14ca5b5 100644
+--- a/GLideN64/src/BufferCopy/ColorBufferToRDRAM.cpp
++++ b/GLideN64/src/BufferCopy/ColorBufferToRDRAM.cpp
+@@ -3,6 +3,10 @@
+ 
+ #include "ColorBufferToRDRAM.h"
+ #include "WriteToRDRAM.h"
++#if defined(OPENATM_N64_COPY_WORKERS)
++#include <cstdlib>
++#include <parallel-color-copy.h>
++#endif
+ 
+ #include <FrameBuffer.h>
+ #include <FrameBufferInfo.h>
+@@ -217,8 +221,23 @@ void ColorBufferToRDRAM::_copy(u32 _startAddress, u32 _endAddress, bool _sync)
+ 		if (gDP.m_subscreen) {
+ 			copyWhiteToRDRAM(m_pCurFrameBuffer);
+ 			gDP.m_subscreen = false;
+-		} else
+-			writeToRdram<u32, u16>(ptr_src, ptr_dst, &ColorBufferToRDRAM::_RGBAtoRGBA16, dummyTester<u32>, 1, width, height, numPixels, _startAddress, m_pCurFrameBuffer->m_startAddress, m_pCurFrameBuffer->m_size);
++		} else {
++			bool copied = false;
++#if defined(OPENATM_N64_COPY_WORKERS)
++			static const char *workersEnabled = std::getenv("OPENATM_N64_COLOR_WORKERS");
++			static const unsigned workerCount = workersEnabled == nullptr ? 2 :
++				(workersEnabled[0] == '0' ? 0 : (workersEnabled[0] == '3' ? 3 : 2));
++			if (workerCount != 0 &&
++				_startAddress == m_pCurFrameBuffer->m_startAddress &&
++				(width & 1) == 0 && numPixels >= 32768 && numPixels % width == 0 &&
++				numPixels / width <= height) {
++				static ParallelColorCopy workers(workerCount);
++				copied = workers.copy(ptr_src, ptr_dst, width, numPixels / width, &ColorBufferToRDRAM::_RGBAtoRGBA16);
++			}
++#endif
++			if (!copied)
++				writeToRdram<u32, u16>(ptr_src, ptr_dst, &ColorBufferToRDRAM::_RGBAtoRGBA16, dummyTester<u32>, 1, width, height, numPixels, _startAddress, m_pCurFrameBuffer->m_startAddress, m_pCurFrameBuffer->m_size);
++		}
+ 	} else if (m_pCurFrameBuffer->m_size == G_IM_SIZ_8b) {
+ 		u8 *ptr_src = (u8*)pPixels;
+ 		u8 *ptr_dst = RDRAM + _startAddress;
+diff --git a/GLideN64/src/convert.cpp b/GLideN64/src/convert.cpp
+index 137c33d..d107336 100644
+--- a/GLideN64/src/convert.cpp
++++ b/GLideN64/src/convert.cpp
+@@ -1,4 +1,7 @@
+ #include "convert.h"
++#if defined(__ARM_NEON__)
++#include <arm_neon.h>
++#endif
+ 
+ const volatile unsigned char Five2Eight[32] =
+ {
+@@ -120,6 +123,46 @@ void UnswapCopyWrap(const u8 *src, u32 srcIdx, u8 *dest, u32 destIdx, u32 destMa
+ 
+ 	// copy dwords
+ 	int numDWords = numBytes >> 2;
++#if defined(__ARM_NEON__)
++	if (destMask >= 15 && (destMask & (destMask + 1)) == 0) {
++		while (numDWords > 0) {
++			const u32 offset = destIdx & destMask;
++			if (offset > destMask - 3)
++				break;
++			// Check the ring boundary once per contiguous span.
++			const int available = ((destMask - offset - 3) >> 2) + 1;
++			const int words = numDWords < available ? numDWords : available;
++			const u8 *input = src + srcIdx;
++			u8 *output = dest + offset;
++			int left = words;
++			for (; left >= 8; left -= 8) {
++				const uint8x16_t first = vld1q_u8(input);
++				const uint8x16_t second = vld1q_u8(input + 16);
++				vst1q_u8(output, vrev32q_u8(first));
++				vst1q_u8(output + 16, vrev32q_u8(second));
++				input += 32;
++				output += 32;
++			}
++			if (left >= 4) {
++				vst1q_u8(output, vrev32q_u8(vld1q_u8(input)));
++				input += 16;
++				output += 16;
++				left -= 4;
++			}
++			for (; left > 0; --left) {
++				u32 word;
++				__builtin_memcpy(&word, input, sizeof(word));
++				word = __builtin_bswap32(word);
++				__builtin_memcpy(output, &word, sizeof(word));
++				input += 4;
++				output += 4;
++			}
++			srcIdx += 4u * words;
++			destIdx += 4u * words;
++			numDWords -= words;
++		}
++	}
++#endif
+ 	while (numDWords--) {
+ 		dest[(destIdx + 3) & destMask] = src[srcIdx++];
+ 		dest[(destIdx + 2) & destMask] = src[srcIdx++];

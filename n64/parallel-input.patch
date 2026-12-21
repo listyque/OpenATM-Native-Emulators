@@ -1,0 +1,18 @@
+--- a/retro_input.h
++++ b/retro_input.h
+@@ -170,13 +170,13 @@
+                 case KEY_LEFT: in->dpad[2] = v; break;
+                 case KEY_RIGHT: in->dpad[3] = v; break;
+                 case OPENATM_BUTTON_B: case KEY_X: case BTN_EAST:
+-                    in->joy[RETRO_DEVICE_ID_JOYPAD_A] = v; break;
++                    in->joy[RETRO_DEVICE_ID_JOYPAD_Y] = v; /* N64 B */ break;
+                 case OPENATM_BUTTON_A: case KEY_Z: case BTN_SOUTH:
+                     in->joy[RETRO_DEVICE_ID_JOYPAD_B] = v; break;
+                 case 308: case KEY_S:
+                     in->joy[RETRO_DEVICE_ID_JOYPAD_X] = v; break;
+                 case 139: case KEY_A:
+-                    in->joy[RETRO_DEVICE_ID_JOYPAD_Y] = v; break;
++                    in->joy[RETRO_DEVICE_ID_JOYPAD_A] = v; break;
+                 case 314: case KEY_RIGHTSHIFT:
+                     in->joy[RETRO_DEVICE_ID_JOYPAD_SELECT] = v;
+                     toggle_ev |= retro_start(in, in->start_down, now); break;

@@ -1,0 +1,134 @@
+diff --git a/gfx/common/egl_common.c b/gfx/common/egl_common.c
+index 5b14c26..3677c1c 100644
+--- a/gfx/common/egl_common.c
++++ b/gfx/common/egl_common.c
+@@ -35,6 +35,8 @@
+ #include "egl_common.h"
+ #include "../../verbosity.h"
+ #include "../../frontend/frontend_driver.h"
++#include <features/features_cpu.h>
++#include "openatm-monitor.h"
+ 
+ #ifndef EGL_OPENGL_ES3_BIT_KHR
+ #define EGL_OPENGL_ES3_BIT_KHR 0x0040
+@@ -593,11 +595,26 @@ void egl_shared_context_free(gfx_ctx_shared_context_t *ctx)
+ void egl_swap_buffers(void *data)
+ {
+    egl_ctx_data_t *egl = (egl_ctx_data_t*)data;
++   static struct openatm_monitor monitor;
++   static bool monitor_started;
+    if (     (egl)
+          && (egl->dpy  != EGL_NO_DISPLAY)
+          && (egl->surf != EGL_NO_SURFACE)
+          )
+-      _egl_swap_buffers(egl->dpy, egl->surf);
++   {
++      retro_time_t started = cpu_features_get_time_usec();
++      if (_egl_swap_buffers(egl->dpy, egl->surf))
++      {
++         retro_time_t finished = cpu_features_get_time_usec();
++         if (!monitor_started)
++         {
++            openatm_monitor_init(&monitor);
++            monitor_started = true;
++         }
++         openatm_monitor_present(&monitor, (unsigned)(finished - started));
++         openatm_monitor_update(&monitor, finished / 1000, true);
++      }
++   }
+ }
+ 
+ void egl_set_swap_interval(egl_ctx_data_t *egl, int interval)
+diff --git a/gfx/drivers_context/mali_fbdev_ctx.c b/gfx/drivers_context/mali_fbdev_ctx.c
+index 4a512ea..d0808dd 100644
+--- a/gfx/drivers_context/mali_fbdev_ctx.c
++++ b/gfx/drivers_context/mali_fbdev_ctx.c
+@@ -81,14 +81,6 @@ static int gfx_ctx_mali_fbdev_get_vinfo(void *data)
+    if (!mali || ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) < 0)
+       goto error;
+ 
+-   /*Workaround to reset yoffset when returned >0 from driver */
+-   if (vinfo.yoffset != 0)
+-   {
+-      vinfo.yoffset = 0;
+-      if (ioctl(fd, FBIOPUT_VSCREENINFO, &vinfo))
+-         RARCH_ERR("[Mali] Error resetting yoffset to 0.\n");
+-   }
+-
+    close(fd);
+    fd = -1;
+ 
+@@ -257,10 +249,10 @@ static void *gfx_ctx_mali_fbdev_init(void *video_driver)
+    EGLint attribs_init[] = {
+       EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+       EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+-      EGL_BLUE_SIZE, 8,
+-      EGL_GREEN_SIZE, 8,
+-      EGL_RED_SIZE, 8,
+-      EGL_ALPHA_SIZE, 8,
++      EGL_BLUE_SIZE, 5,
++      EGL_GREEN_SIZE, 6,
++      EGL_RED_SIZE, 5,
++      EGL_DEPTH_SIZE, 16,
+       EGL_NONE
+    };
+    EGLint attribs_create[] = {
+@@ -270,7 +262,7 @@ static void *gfx_ctx_mali_fbdev_init(void *video_driver)
+ 
+    if (mali_flags & GFX_CTX_MALI_FBDEV_FLAG_GLES3)
+       attribs_init[1] = EGL_OPENGL_ES3_BIT;
+-   RARCH_LOG("[Mali] GLES version = %d.\n", (mali_flags & GFX_CTX_MALI_FBDEV_FLAG_GLES3) ? 3 : 2);
++   RARCH_LOG("[OpenATM] Using SGX WSEGL on /dev/fb0.\n");
+ #endif
+    if (!(mali = (mali_ctx_data_t*)calloc(1, sizeof(*mali))))
+        return NULL;
+@@ -283,7 +275,7 @@ static void *gfx_ctx_mali_fbdev_init(void *video_driver)
+    if (!egl_init_context(&mali->egl, EGL_NONE, EGL_DEFAULT_DISPLAY,
+             &major, &minor, &n, attribs_init, NULL) ||
+    !egl_create_context(&mali->egl, attribs_create) ||
+-   !egl_create_surface(&mali->egl, &mali->native_window))
++   !egl_create_surface(&mali->egl, (void *)(uintptr_t)1))
+       goto error;
+ #endif
+ 
+@@ -296,7 +288,8 @@ static void *gfx_ctx_mali_fbdev_init(void *video_driver)
+ 
+ error:
+    egl_report_error();
+-   gfx_ctx_mali_fbdev_destroy(mali);
++   egl_destroy(&mali->egl);
++   free(mali);
+    return NULL;
+ }
+ 
+@@ -402,7 +395,7 @@ static bool gfx_ctx_mali_create_surface(void *data)
+ {
+ #ifdef HAVE_EGL
+    mali_ctx_data_t *mali = (mali_ctx_data_t*)data;
+-   return egl_create_surface(&mali->egl, &mali->native_window);
++   return egl_create_surface(&mali->egl, (void *)(uintptr_t)1);
+ #else
+    return false;
+ #endif
+@@ -448,7 +441,7 @@ const gfx_ctx_driver_t gfx_ctx_mali_fbdev = {
+    NULL,
+    NULL,
+    NULL,
+-   "fbdev_mali",
++   "openatm_sgx",
+    gfx_ctx_mali_fbdev_get_flags,
+    gfx_ctx_mali_fbdev_set_flags,
+    gfx_ctx_mali_fbdev_bind_hw_render,
+diff --git a/libretro-common/hash/lrc_hash.c b/libretro-common/hash/lrc_hash.c
+index ea6b11c..f4ce6fc 100644
+--- a/libretro-common/hash/lrc_hash.c
++++ b/libretro-common/hash/lrc_hash.c
+@@ -76,7 +76,7 @@
+ #define SHA_ARM_NEEDS_TARGET 1
+ #define SHA_ARM_DISPATCH     1
+ #endif
+-#elif defined(__arm__) && defined(__ARMEL__) && !defined(_MSC_VER) \
++#elif defined(__arm__) && defined(__ARMEL__) && !defined(_MSC_VER) && __ARM_ARCH >= 8 \
+    && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+ /* 32-bit code on an ARMv8 CPU with the Cryptographic Extension: the
+  * same instructions in AArch32 (Android's armeabi-v7a build among

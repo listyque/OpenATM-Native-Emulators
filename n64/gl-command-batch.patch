@@ -1,0 +1,713 @@
+diff --git a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/RingBufferPool.cpp b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/RingBufferPool.cpp
+index 586ddf8..457476f 100644
+--- a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/RingBufferPool.cpp
++++ b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/RingBufferPool.cpp
+@@ -92,6 +92,8 @@ PoolBufferPointer RingBufferPool::createPoolBuffer(const char* _buffer, size_t _
+ 				startOffset = 0;
+ 				m_inUseEndOffset = realBufferSize;
+ 			} else {
++				if (m_beforeWait)
++					m_beforeWait();
+ 				{
+ 					std::unique_lock<std::mutex> lock(m_mutex);
+ 					m_condition.wait(lock, [this, realBufferSize] {
+@@ -116,6 +118,8 @@ PoolBufferPointer RingBufferPool::createPoolBuffer(const char* _buffer, size_t _
+ 				throw std::runtime_error(errorString.str().c_str());
+ 			}
+ 
++			if (m_beforeWait)
++				m_beforeWait();
+ 			std::unique_lock<std::mutex> lock(m_mutex);
+ 			size_t poolBufferSize = m_poolBuffer.size();
+ 			if (m_poolBuffer.size() < realBufferSize) {
+diff --git a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/RingBufferPool.h b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/RingBufferPool.h
+index b14c943..655c700 100644
+--- a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/RingBufferPool.h
++++ b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/RingBufferPool.h
+@@ -33,6 +33,7 @@ class RingBufferPool
+ public:
+ 
+ 	explicit RingBufferPool(size_t _poolSize);
++	void setBeforeWait(void (*callback)()) { m_beforeWait = callback; }
+ 
+ 	// Create a buffer pool. This method will block if there is not enough space until
+ 	// enough space has been freed from a seperate thread. If a buffer bigger than the
+@@ -55,7 +56,8 @@ private:
+ 	std::atomic<bool> m_full;
+ 	std::condition_variable_any m_condition;
+ 	size_t m_maxBufferPoolSize;
++	void (*m_beforeWait)() = nullptr;
+ 	static const size_t m_startBufferPoolSize = 1024 * 1024 * 10;
+ };
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_ObjectPool.cpp b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_ObjectPool.cpp
+index e8b402a..d41601e 100644
+--- a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_ObjectPool.cpp
++++ b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_ObjectPool.cpp
+@@ -9,12 +9,12 @@ namespace opengl {
+ 
+ 	bool PoolObject::isInUse()
+ 	{
+-		return m_inUse;
++		return m_inUse.load(std::memory_order_acquire);
+ 	}
+ 
+ 	void PoolObject::setInUse(bool _inUse)
+ 	{
+-		m_inUse = _inUse;
++		m_inUse.store(_inUse, std::memory_order_release);
+ 	}
+ 
+ 	int PoolObject::getPoolId()
+diff --git a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_ObjectPool.h b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_ObjectPool.h
+index 9ab93d8..a52245d 100644
+--- a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_ObjectPool.h
++++ b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_ObjectPool.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <memory>
++#include <atomic>
+ #include <vector>
+ 
+ 
+@@ -23,7 +24,7 @@ namespace opengl {
+ 		void setObjectId(int _objectId);
+ 	private:
+ 
+-		bool m_inUse;
++		std::atomic<bool> m_inUse;
+ 		int m_poolId;
+ 		int m_objectId;
+ 	};
+diff --git a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_WrappedFunctions.h b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_WrappedFunctions.h
+index 58cf319..a066842 100644
+--- a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_WrappedFunctions.h
++++ b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_WrappedFunctions.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <thread>
++#include <array>
+ #include <mutex>
+ #include <atomic>
+ #include <condition_variable>
+@@ -1025,14 +1026,30 @@ public:
+ 	{
+ 	}
+ 
+-	static std::shared_ptr<OpenGlCommand> get(GLenum mode, GLint first, GLsizei count, const PoolBufferPointer& data)
++	static std::shared_ptr<GlDrawArraysUnbufferedCommand> get(GLenum mode, GLint first, GLsizei count,
++		GLsizei stride, const PoolBufferPointer& data)
+ 	{
+ 		static int poolId = OpenGlCommandPool::get().getNextAvailablePool();
+ 		auto ptr = getFromPool<GlDrawArraysUnbufferedCommand>(poolId);
+-		ptr->set(mode, first, count, data);
++		ptr->set(mode, first, count, stride, data);
+ 		return ptr;
+ 	}
+ 
++	bool appendTriangles(GLenum mode, GLint first, GLsizei count, GLsizei stride, const PoolBufferPointer& data)
++	{
++		if (mode != GL_TRIANGLES || m_mode != mode || first != 0 || m_first != 0 ||
++			count <= 0 || m_count <= 0 || count % 3 != 0 || m_count % 3 != 0 ||
++			stride <= 0 || m_stride != stride || m_extraCount == m_extra.size())
++			return false;
++		const size_t bytes = static_cast<size_t>(count) * stride;
++		if (data.getSize() != bytes || m_data.getSize() != static_cast<size_t>(m_firstCount) * stride ||
++			static_cast<size_t>(m_count) * stride + bytes > m_attribsData.size())
++			return false;
++		m_extra[m_extraCount++] = data;
++		m_count += count;
++		return true;
++	}
++
+ 	void commandToExecute() override
+ 	{
+ 		auto& vertexAttributes = GlVertexAttribPointerManager::getVertexAttributesRender();
+@@ -1050,23 +1067,38 @@ public:
+ 
+ 		const char* data = OpenGlCommand::m_ringBufferPool.getBufferFromPool(m_data);
+ 		std::copy_n(data, m_data.getSize(), m_attribsData.begin());
++		size_t offset = m_data.getSize();
++		for (unsigned i = 0; i < m_extraCount; ++i) {
++			const auto &span = m_extra[i];
++			std::copy_n(OpenGlCommand::m_ringBufferPool.getBufferFromPool(span), span.getSize(),
++				m_attribsData.data() + offset);
++			offset += span.getSize();
++		}
+ 		ptrDrawArrays(m_mode, m_first, m_count);
+ 		OpenGlCommand::m_ringBufferPool.removeBufferFromPool(m_data);
++		for (unsigned i = 0; i < m_extraCount; ++i)
++			OpenGlCommand::m_ringBufferPool.removeBufferFromPool(m_extra[i]);
+ 	}
+ 
+ private:
+-	void set(GLenum mode, GLint first, GLsizei count, const PoolBufferPointer& data)
++	void set(GLenum mode, GLint first, GLsizei count, GLsizei stride, const PoolBufferPointer& data)
+ 	{
+ 		m_mode = mode;
+ 		m_first = first;
+ 		m_count = count;
++		m_firstCount = count;
++		m_stride = stride;
+ 		m_data = data;
++		m_extraCount = 0;
+ 	}
+ 
+ 	GLenum m_mode;
+ 	GLint m_first;
+ 	GLsizei m_count;
++	GLsizei m_firstCount, m_stride;
+ 	PoolBufferPointer m_data;
++	std::array<PoolBufferPointer, 7> m_extra;
++	unsigned m_extraCount;
+ 	static std::vector<char> m_attribsData;
+ };
+ 
+diff --git a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_Wrapper.cpp b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_Wrapper.cpp
+index ab7bca3..bb92a60 100644
+--- a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_Wrapper.cpp
++++ b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_Wrapper.cpp
+@@ -1,6 +1,10 @@
+ #include "opengl_Wrapper.h"
+ #include "opengl_WrappedFunctions.h"
+ #include "Graphics/OpenGLContext/GLFunctions.h"
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
+ #include <memory>
+ #include <set>
+ 
+@@ -30,10 +34,108 @@ namespace opengl {
+ 	BlockingReaderWriterQueue<std::shared_ptr<OpenGlCommand>> FunctionWrapper::m_commandQueue;
+ 	BlockingReaderWriterQueue<std::shared_ptr<OpenGlCommand>> FunctionWrapper::m_commandQueueHighPriority;
+ 
++#if defined(__LIBRETRO__) && !defined(GL_DEBUG)
++	class OpenGlCommandBatch final : public OpenGlCommand
++	{
++	public:
++		OpenGlCommandBatch() : OpenGlCommand(false, false, "OpenGL command batch", false) {}
++
++		static std::shared_ptr<OpenGlCommandBatch> get()
++		{
++			static const int poolId = OpenGlCommandPool::get().getNextAvailablePool();
++			return getFromPool<OpenGlCommandBatch>(poolId);
++		}
++
++		bool append(std::shared_ptr<OpenGlCommand> command, GlDrawArraysUnbufferedCommand *arrayDraw)
++		{
++			m_lastArrayDraw = arrayDraw;
++			m_commands[m_size++] = std::move(command);
++			return m_size == m_commands.size();
++		}
++
++		bool appendTriangles(GLenum mode, GLint first, GLsizei count, GLsizei stride,
++			const PoolBufferPointer &data)
++		{
++			return m_lastArrayDraw && m_lastArrayDraw->appendTriangles(mode, first, count, stride, data);
++		}
++
++		unsigned size() const { return m_size; }
++
++	private:
++		void commandToExecute() override
++		{
++			for (unsigned i = 0; i < m_size; ++i) {
++				auto command = std::move(m_commands[i]);
++				command->performCommandSingleThreaded();
++			}
++			m_lastArrayDraw = nullptr;
++			m_size = 0;
++		}
++
++		std::array<std::shared_ptr<OpenGlCommand>, 16> m_commands;
++		GlDrawArraysUnbufferedCommand *m_lastArrayDraw = nullptr;
++		unsigned m_size = 0;
++	};
++
++	static std::shared_ptr<OpenGlCommandBatch> pendingBatch;
++	static bool batchCommands;
++	static bool mergeDraws;
++	static bool traceQueue;
++	static unsigned queueEntries, priorityEntries, packets, packedCommands, maxPacket;
++	static unsigned draws, triangles, mergedDraws;
++	static uint64_t vertexBytes, textureBytes;
++
++	static void traceDraw(GLenum mode, GLsizei count)
++	{
++		if (!traceQueue)
++			return;
++		++draws;
++		if (mode == GL_TRIANGLES && count > 0)
++			triangles += count / 3;
++		else if ((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count > 2)
++			triangles += count - 2;
++	}
++#endif
++
++	void FunctionWrapper::flushCommandBatch()
++	{
++#if defined(__LIBRETRO__) && !defined(GL_DEBUG)
++		if (!pendingBatch)
++			return;
++		if (traceQueue) {
++			++queueEntries;
++			++packets;
++			packedCommands += pendingBatch->size();
++			maxPacket = std::max(maxPacket, pendingBatch->size());
++		}
++		m_commandQueue.enqueue(std::move(pendingBatch));
++#endif
++	}
++
++	void FunctionWrapper::executeBatchableCommand(std::shared_ptr<OpenGlCommand> command,
++		GlDrawArraysUnbufferedCommand *arrayDraw)
++	{
++#if defined(__LIBRETRO__) && !defined(GL_DEBUG)
++		if (batchCommands) {
++			if (!pendingBatch)
++				pendingBatch = OpenGlCommandBatch::get();
++			if (pendingBatch->append(std::move(command), arrayDraw))
++				flushCommandBatch();
++			return;
++		}
++#endif
++		executeCommand(std::move(command));
++	}
++
+ 
+ 	void FunctionWrapper::executeCommand(std::shared_ptr<OpenGlCommand> _command)
+ 	{
+ #if !defined(GL_DEBUG)
++#if defined(__LIBRETRO__)
++		flushCommandBatch();
++		if (traceQueue)
++			++queueEntries;
++#endif
+ 		m_commandQueue.enqueue(_command);
+ 		_command->waitOnCommand();
+ #elif !defined(GL_PROFILE)
+@@ -53,6 +155,14 @@ namespace opengl {
+ 	void FunctionWrapper::executePriorityCommand(std::shared_ptr<OpenGlCommand> _command)
+ 	{
+ #if !defined(GL_DEBUG)
++#if defined(__LIBRETRO__)
++		if (batchCommands) {
++			executeCommand(std::move(_command));
++			return;
++		}
++		if (traceQueue)
++			++priorityEntries;
++#endif
+ 		m_commandQueueHighPriority.enqueue(_command);
+ 		m_commandQueue.enqueue(nullptr);
+ 		_command->waitOnCommand();
+@@ -136,6 +246,17 @@ namespace opengl {
+ 
+ 	void FunctionWrapper::setThreadedMode(u32 _threaded)
+ 	{
++#if defined(__LIBRETRO__) && !defined(GL_DEBUG)
++		const char *enabled = std::getenv("OPENATM_N64_GL_BATCH");
++		mergeDraws = _threaded && enabled && enabled[0] == '2' && enabled[1] == '\0';
++		batchCommands = mergeDraws || (_threaded && enabled && enabled[0] == '1' && enabled[1] == '\0');
++		traceQueue = std::getenv("OPENATM_N64_TEST_REPLAY") != nullptr;
++		queueEntries = priorityEntries = packets = packedCommands = maxPacket = 0;
++		draws = triangles = mergedDraws = 0;
++		vertexBytes = textureBytes = 0;
++		// Space waits must let the renderer see commands that will free the ring.
++		OpenGlCommand::m_ringBufferPool.setBeforeWait(batchCommands ? flushCommandBatch : nullptr);
++#endif
+ #ifdef GL_DEBUG
+ 		m_threaded_wrapper = true;
+ 		m_shutdown = false;
+@@ -159,7 +280,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrBlendFunc(GLenum sfactor, GLenum dfactor)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlBlendFuncCommand::get(sfactor, dfactor));
++			executeBatchableCommand(GlBlendFuncCommand::get(sfactor, dfactor));
+ 		else
+ 			ptrBlendFunc(sfactor, dfactor);
+ 	}
+@@ -167,7 +288,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrBlendFuncSeparate(GLenum sfactorcolor, GLenum dfactorcolor, GLenum sfactoralpha, GLenum dfactoralpha)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlBlendFuncSeparateCommand::get(sfactorcolor, dfactorcolor, sfactoralpha, dfactoralpha));
++			executeBatchableCommand(GlBlendFuncSeparateCommand::get(sfactorcolor, dfactorcolor, sfactoralpha, dfactoralpha));
+ 		else
+ 			ptrBlendFuncSeparate(sfactorcolor, dfactorcolor, sfactoralpha, dfactoralpha);
+ 	}
+@@ -184,7 +305,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrClearColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlClearColorCommand::get(red, green, blue, alpha));
++			executeBatchableCommand(GlClearColorCommand::get(red, green, blue, alpha));
+ 		else
+ 			ptrClearColor(red, green, blue, alpha);
+ 	}
+@@ -192,7 +313,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrCullFace(GLenum mode)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlCullFaceCommand::get(mode));
++			executeBatchableCommand(GlCullFaceCommand::get(mode));
+ 		else
+ 			ptrCullFace(mode);
+ 	}
+@@ -200,7 +321,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrDepthFunc(GLenum func)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlDepthFuncCommand::get(func));
++			executeBatchableCommand(GlDepthFuncCommand::get(func));
+ 		else
+ 			ptrDepthFunc(func);
+ 	}
+@@ -208,7 +329,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrDepthMask(GLboolean flag)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlDepthMaskCommand::get(flag));
++			executeBatchableCommand(GlDepthMaskCommand::get(flag));
+ 		else
+ 			ptrDepthMask(flag);
+ 	}
+@@ -216,7 +337,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrDisable(GLenum cap)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlDisableCommand::get(cap));
++			executeBatchableCommand(GlDisableCommand::get(cap));
+ 		else
+ 			ptrDisable(cap);
+ 	}
+@@ -224,7 +345,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrEnable(GLenum cap)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlEnableCommand::get(cap));
++			executeBatchableCommand(GlEnableCommand::get(cap));
+ 		else
+ 			ptrEnable(cap);
+ 	}
+@@ -248,7 +369,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrPolygonOffset(GLfloat factor, GLfloat units)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlPolygonOffsetCommand::get(factor, units));
++			executeBatchableCommand(GlPolygonOffsetCommand::get(factor, units));
+ 		else
+ 			ptrPolygonOffset(factor, units);
+ 	}
+@@ -256,7 +377,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrScissor(GLint x, GLint y, GLsizei width, GLsizei height)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlScissorCommand::get(x, y, width, height));
++			executeBatchableCommand(GlScissorCommand::get(x, y, width, height));
+ 		else
+ 			ptrScissor(x, y, width, height);
+ 	}
+@@ -264,7 +385,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrViewport(GLint x, GLint y, GLsizei width, GLsizei height)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlViewportCommand::get(x, y, width, height));
++			executeBatchableCommand(GlViewportCommand::get(x, y, width, height));
+ 		else
+ 			ptrViewport(x, y, width, height);
+ 	}
+@@ -272,7 +393,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrBindTexture(GLenum target, GLuint texture)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlBindTextureCommand::get(target, texture));
++			executeBatchableCommand(GlBindTextureCommand::get(target, texture));
+ 		else
+ 			ptrBindTexture(target, texture);
+ 	}
+@@ -285,6 +406,10 @@ namespace opengl {
+ 			PoolBufferPointer data;
+ 			if (totalBytes > 0 && pixels != nullptr) {
+ 				data = OpenGlCommand::m_ringBufferPool.createPoolBuffer(reinterpret_cast<const char*>(pixels), totalBytes);
++#if defined(__LIBRETRO__) && !defined(GL_DEBUG)
++				if (traceQueue)
++					textureBytes += totalBytes;
++#endif
+ 			}
+ 
+ 			if (totalBytes < 0) {
+@@ -347,6 +472,10 @@ namespace opengl {
+ 			PoolBufferPointer data;
+ 			if (totalBytes > 0 && pixels != nullptr) {
+ 				data = OpenGlCommand::m_ringBufferPool.createPoolBuffer(reinterpret_cast<const char*>(pixels), totalBytes);
++#if defined(__LIBRETRO__) && !defined(GL_DEBUG)
++				if (traceQueue)
++					textureBytes += totalBytes;
++#endif
+ 			}
+ 
+ 			if (totalBytes < 0) {
+@@ -361,12 +490,32 @@ namespace opengl {
+ 	void FunctionWrapper::wrDrawArrays(GLenum mode, GLint first, GLsizei count)
+ 	{
+ 		if (m_threaded_wrapper) {
++#if defined(__LIBRETRO__) && !defined(GL_DEBUG)
++			traceDraw(mode, count);
++#endif
+ 			if (m_fastVertexAttributes) {
+-				executeCommand(GlDrawArraysCommand::get(mode, first, count));
++				executeBatchableCommand(GlDrawArraysCommand::get(mode, first, count));
+ 			} else {
+ 				const char* ptr = GlVertexAttribPointerManager::getSmallestPtr();
+-				PoolBufferPointer buffer = OpenGlCommand::m_ringBufferPool.createPoolBuffer(ptr, (count + 1)*GlVertexAttribPointerManager::getStride());
+-				executeCommand(GlDrawArraysUnbufferedCommand::get(mode, first, count, buffer));
++				const GLsizei stride = GlVertexAttribPointerManager::getStride();
++				if (!ptr || stride <= 0 || first < 0 || count <= 0) {
++					executeCommand(GlDrawArraysCommand::get(mode, first, count));
++					return;
++				}
++				const size_t bytes = (static_cast<size_t>(first) + count) * stride;
++				PoolBufferPointer buffer = OpenGlCommand::m_ringBufferPool.createPoolBuffer(ptr, bytes);
++#if defined(__LIBRETRO__) && !defined(GL_DEBUG)
++				if (traceQueue)
++					vertexBytes += buffer.getSize();
++				if (mergeDraws && pendingBatch && pendingBatch->appendTriangles(mode, first, count, stride, buffer)) {
++					if (traceQueue)
++						++mergedDraws;
++					return;
++				}
++#endif
++				auto draw = GlDrawArraysUnbufferedCommand::get(mode, first, count, stride, buffer);
++				auto *arrayDraw = draw.get();
++				executeBatchableCommand(std::move(draw), arrayDraw);
+ 			}
+ 		} else {
+ 			ptrDrawArrays(mode, first, count);
+@@ -437,13 +586,19 @@ namespace opengl {
+ 		PoolBufferPointer buffer = OpenGlCommand::m_ringBufferPool.createPoolBuffer(ptr, (maxElementIndex + 1)*GlVertexAttribPointerManager::getStride());
+ 		PoolBufferPointer elementsCopy = OpenGlCommand::m_ringBufferPool.createPoolBuffer(reinterpret_cast<const char*>(indices), count*typeSizeBytes);
+ 
+-		executeCommand(GlDrawElementsUnbufferedCommand::get(mode, count, type, elementsCopy, buffer));
++#if defined(__LIBRETRO__) && !defined(GL_DEBUG)
++		traceDraw(mode, count);
++		if (traceQueue)
++			vertexBytes += buffer.getSize();
++#endif
++
++		executeBatchableCommand(GlDrawElementsUnbufferedCommand::get(mode, count, type, elementsCopy, buffer));
+ 	}
+ 
+ 	void FunctionWrapper::wrLineWidth(GLfloat width)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlLineWidthCommand::get(width));
++			executeBatchableCommand(GlLineWidthCommand::get(width));
+ 		else
+ 			ptrLineWidth(width);
+ 	}
+@@ -518,7 +673,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrActiveTexture(GLenum texture)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlActiveTextureCommand::get(texture));
++			executeBatchableCommand(GlActiveTextureCommand::get(texture));
+ 		else
+ 			ptrActiveTexture(texture);
+ 	}
+@@ -526,7 +681,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrBlendColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlBlendColorCommand::get(red, green, blue, alpha));
++			executeBatchableCommand(GlBlendColorCommand::get(red, green, blue, alpha));
+ 		else
+ 			ptrBlendColor(red, green, blue, alpha);
+ 	}
+@@ -612,7 +767,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrUseProgram(GLuint program)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlUseProgramCommand::get(program));
++			executeBatchableCommand(GlUseProgramCommand::get(program));
+ 		else
+ 			ptrUseProgram(program);
+ 	}
+@@ -632,7 +787,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrUniform1i(GLint location, GLint v0)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlUniform1iCommand::get(location, v0));
++			executeBatchableCommand(GlUniform1iCommand::get(location, v0));
+ 		else
+ 			ptrUniform1i(location, v0);
+ 	}
+@@ -640,7 +795,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrUniform1f(GLint location, GLfloat v0)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlUniform1fCommand::get(location, v0));
++			executeBatchableCommand(GlUniform1fCommand::get(location, v0));
+ 		else
+ 			ptrUniform1f(location, v0);
+ 	}
+@@ -648,7 +803,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrUniform2f(GLint location, GLfloat v0, GLfloat v1)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlUniform2fCommand::get(location, v0, v1));
++			executeBatchableCommand(GlUniform2fCommand::get(location, v0, v1));
+ 		else
+ 			ptrUniform2f(location, v0, v1);
+ 	}
+@@ -656,7 +811,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrUniform2i(GLint location, GLint v0, GLint v1)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlUniform2iCommand::get(location, v0, v1));
++			executeBatchableCommand(GlUniform2iCommand::get(location, v0, v1));
+ 		else
+ 			ptrUniform2i(location, v0, v1);
+ 	}
+@@ -664,7 +819,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrUniform4i(GLint location, GLint v0, GLint v1, GLint v2, GLint v3)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlUniform4iCommand::get(location, v0, v1, v2, v3));
++			executeBatchableCommand(GlUniform4iCommand::get(location, v0, v1, v2, v3));
+ 		else
+ 			ptrUniform4i(location, v0, v1, v2, v3);
+ 	}
+@@ -673,7 +828,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrUniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlUniform4fCommand::get(location, v0, v1, v2, v3));
++			executeBatchableCommand(GlUniform4fCommand::get(location, v0, v1, v2, v3));
+ 		else
+ 			ptrUniform4f(location, v0, v1, v2, v3);
+ 	}
+@@ -756,7 +911,7 @@ namespace opengl {
+ 	{
+ 		if (m_threaded_wrapper) {
+ 			GlVertexAttribPointerManager::enableVertexAttributeIndex(index);
+-			executeCommand(GlEnableVertexAttribArrayCommand::get(index));
++			executeBatchableCommand(GlEnableVertexAttribArrayCommand::get(index));
+ 		}
+ 		else
+ 			ptrEnableVertexAttribArray(index);
+@@ -766,7 +921,7 @@ namespace opengl {
+ 	{
+ 		if (m_threaded_wrapper) {
+ 			GlVertexAttribPointerManager::disableVertexAttributeIndex(index);
+-			executeCommand(GlDisableVertexAttribArrayCommand::get(index));
++			executeBatchableCommand(GlDisableVertexAttribArrayCommand::get(index));
+ 		} else
+ 			ptrDisableVertexAttribArray(index);
+ 	}
+@@ -775,10 +930,10 @@ namespace opengl {
+ 	{
+ 		if (m_threaded_wrapper) {
+ 			if (m_fastVertexAttributes) {
+-				executeCommand(GlVertexAttribPointerBufferedCommand::get(index, size, type, normalized, stride, pointer));
++				executeBatchableCommand(GlVertexAttribPointerBufferedCommand::get(index, size, type, normalized, stride, pointer));
+ 			} else {
+ 				GlVertexAttribPointerManager::update(index, size, type, normalized, stride, pointer);
+-				executeCommand(GlVertexAttribPointerUnbufferedCommand::get(index, size, type, normalized, stride, pointer));
++				executeBatchableCommand(GlVertexAttribPointerUnbufferedCommand::get(index, size, type, normalized, stride, pointer));
+ 			}
+ 		}
+ 		else
+@@ -796,7 +951,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrVertexAttrib1f(GLuint index, GLfloat x)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlVertexAttrib1fCommand::get(index, x));
++			executeBatchableCommand(GlVertexAttrib1fCommand::get(index, x));
+ 		else
+ 			ptrVertexAttrib1f(index, x);
+ 	}
+@@ -804,7 +959,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrVertexAttrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlVertexAttrib4fCommand::get(index, x, y, z, w));
++			executeBatchableCommand(GlVertexAttrib4fCommand::get(index, x, y, z, w));
+ 		else
+ 			ptrVertexAttrib4f(index, x, y, z, w);
+ 	}
+@@ -821,7 +976,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrDepthRangef(GLfloat n, GLfloat f)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlDepthRangefCommand::get(n, f));
++			executeBatchableCommand(GlDepthRangefCommand::get(n, f));
+ 		else
+ 			ptrDepthRangef(n, f);
+ 	}
+@@ -829,7 +984,7 @@ namespace opengl {
+ 	void FunctionWrapper::wrClearDepthf(GLfloat d)
+ 	{
+ 		if (m_threaded_wrapper)
+-			executeCommand(GlClearDepthfCommand::get(d));
++			executeBatchableCommand(GlClearDepthfCommand::get(d));
+ 		else
+ 			ptrClearDepthf(d);
+ 	}
+@@ -1470,6 +1625,12 @@ namespace opengl {
+ 		if (m_threaded_wrapper) {
+ 			executeCommand(CoreVideoQuitCommand::get());
+ 			executeCommand(ShutdownCommand::get());
++#if defined(__LIBRETRO__) && !defined(GL_DEBUG)
++			if (traceQueue)
++				std::fprintf(stderr, "N64_GL_QUEUE entries=%u priority=%u packets=%u packed=%u max_packet=%u draws=%u triangles=%u vertex_bytes=%llu texture_bytes=%llu merged_draws=%u\n",
++					queueEntries, priorityEntries, packets, packedCommands, maxPacket, draws, triangles,
++					static_cast<unsigned long long>(vertexBytes), static_cast<unsigned long long>(textureBytes), mergedDraws);
++#endif
+ 		}
+ 		else
+ 			CoreVideoQuitCommand::get()->performCommandSingleThreaded();
+diff --git a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_Wrapper.h b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_Wrapper.h
+index f433259..412a58c 100644
+--- a/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_Wrapper.h
++++ b/GLideN64/src/Graphics/OpenGLContext/ThreadedOpenGl/opengl_Wrapper.h
+@@ -15,12 +15,17 @@ using namespace moodycamel;
+ 
+ namespace opengl {
+ 
++	class GlDrawArraysUnbufferedCommand;
++
+ 	class FunctionWrapper
+ 	{
+     public:
+ 		static void commandLoop();
+ 	private:
+ 		static void executeCommand(std::shared_ptr<OpenGlCommand> _command);
++		static void executeBatchableCommand(std::shared_ptr<OpenGlCommand> _command,
++			GlDrawArraysUnbufferedCommand *arrayDraw = nullptr);
++		static void flushCommandBatch();
+ 
+ 		static void executePriorityCommand(std::shared_ptr<OpenGlCommand> _command);
+ 
+diff --git a/GLideN64/src/SoftwareRender.cpp b/GLideN64/src/SoftwareRender.cpp
+index ae6ada6..72464c9 100644
+--- a/GLideN64/src/SoftwareRender.cpp
++++ b/GLideN64/src/SoftwareRender.cpp
+@@ -362,7 +362,9 @@ f32 renderAndDrawTriangles(const SPVertex *_pVertices,
+ 		return 0.0f;
+ 
+ 	f32 maxY = 0.0f;
+-	std::vector<SPVertex> vResult;
++	// The threaded draw copies client vertices before returning to the producer.
++	thread_local std::vector<SPVertex> vResult;
++	vResult.clear();
+ 	vResult.reserve(_numElements * 3);
+ 
+ 	//Current depth buffer can be null if we are loading from a save state

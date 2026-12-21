@@ -1,0 +1,734 @@
+diff --git a/plugins/gpu-gles/gpuDraw.c b/plugins/gpu-gles/gpuDraw.c
+index c530ba0a..86b6d8f5 100644
+--- a/plugins/gpu-gles/gpuDraw.c
++++ b/plugins/gpu-gles/gpuDraw.c
+@@ -857,11 +857,52 @@ static inline BOOL offset_neon(unsigned corners)
+    sx += (float)(f & 15u) * 0.0625f;
+    sy += (float)(f >> 4) * 0.0625f;
+   }
+-  vertex[i].x = sx;
+-  vertex[i].y = sy;
++  vertex[i].x = sx;
++  vertex[i].y = sy;
+  }
+  return FALSE;
+ }
++
++static inline int offset_compact(unsigned corners, int16_t out_xy[8])
++{
++ if (bDisplayNotSet)
++  SetOGLDisplaySettings(1);
++
++ int16x8_t xy = {lx0, lx1, lx2, corners == 4 ? lx3 : 0,
++                 ly0, ly1, ly2, corners == 4 ? ly3 : 0};
++ if (!(dwActFixes & 16)) {
++  xy = vshrq_n_s16(vshlq_n_s16(xy, SIGNSHIFT - 16), SIGNSHIFT - 16);
++  lx0 = xy[0]; lx1 = xy[1]; lx2 = xy[2];
++  ly0 = xy[4]; ly1 = xy[5]; ly2 = xy[6];
++  if (corners == 4) { lx3 = xy[3]; ly3 = xy[7]; }
++  if (corners == 4 ? CheckCoord4() : CheckCoord3()) return 1;
++ }
++ const int32_t ox = PSXDisplay.CumulOffset.x;
++ const int32_t oy = PSXDisplay.CumulOffset.y;
++ const int32_t sx[4] = { (int32_t)xy[0] + ox, (int32_t)xy[1] + ox, (int32_t)xy[2] + ox, (int32_t)xy[3] + ox };
++ const int32_t sy[4] = { (int32_t)xy[4] + oy, (int32_t)xy[5] + oy, (int32_t)xy[6] + oy, (int32_t)xy[7] + oy };
++ if (pcsx_gpu_pgxp) {
++  for (unsigned i = 0; i < corners; ++i) {
++   int32_t px = sx[i] << 4;
++   int32_t py = sy[i] << 4;
++   if (pcsx_pgxp_cur_valid) {
++    uint8_t f = pcsx_pgxp_cur_frac[i];
++    px += (int32_t)(f & 15u);
++    py += (int32_t)(f >> 4);
++   }
++   if ((int16_t)px != px || (int16_t)py != py) return -1;
++   out_xy[i * 2]     = (int16_t)px;
++   out_xy[i * 2 + 1] = (int16_t)py;
++  }
++ } else {
++  for (unsigned i = 0; i < corners; ++i) {
++   if ((int16_t)sx[i] != sx[i] || (int16_t)sy[i] != sy[i]) return -1;
++   out_xy[i * 2]     = (int16_t)sx[i];
++   out_xy[i * 2 + 1] = (int16_t)sy[i];
++  }
++ }
++ return 0;
++}
+ #endif
+ 
+ BOOL offset3(void)
+@@ -1176,12 +1217,18 @@ void assignTextureSprite(void)
+ ///////////////////////////////////////////////////////// 
+ 
+ #if defined(PCSX_LEGACY_GLES) && defined(OWNSCALE)
+-static void cached_atlas_uv(unsigned vertices)
++static float pcsx_atlas_uv_lut[256];
++static inline const float *pcsx_uv_lut(void)
+ {
+- static float uv[256];
+- if (!uv[1])
++ if (!pcsx_atlas_uv_lut[1])
+   for (unsigned i = 1; i < 256; ++i)
+-   uv[i] = (float)i / ST_FAC;
++   pcsx_atlas_uv_lut[i] = (float)i / ST_FAC;
++ return pcsx_atlas_uv_lut;
++}
++
++static void cached_atlas_uv(unsigned vertices)
++{
++ const float *uv = pcsx_uv_lut();
+  for (unsigned i = 0; i < vertices; ++i)
+   {
+    vertex[i].sow = uv[gl_ux[i]];
+@@ -1189,6 +1236,36 @@ static void cached_atlas_uv(unsigned vertices)
+   }
+  if (pcsx_prep_profile) pcsx_prep_uv_vertices += vertices;
+ }
++
++static inline void compact_atlas_uv(unsigned vertices, float uv_out[8])
++{
++ const float *uv = pcsx_uv_lut();
++ for (unsigned i = 0; i < vertices; ++i)
++  {
++   uv_out[i * 2]     = uv[gl_ux[i]];
++   uv_out[i * 2 + 1] = uv[gl_vy[i]];
++  }
++ if (pcsx_prep_profile) pcsx_prep_uv_vertices += vertices;
++ if (iFilterType)
++  {
++   float fxmin = 256.0f, fxmax = 0.0f, fymin = 256.0f, fymax = 0.0f;
++   for (unsigned i = 0; i < vertices; ++i)
++    {
++     float u = uv_out[i * 2], v = uv_out[i * 2 + 1];
++     if (u < fxmin) fxmin = u;
++     if (v < fymin) fymin = v;
++     if (u > fxmax) fxmax = u;
++     if (v > fymax) fymax = v;
++    }
++   for (unsigned i = 0; i < vertices; ++i)
++    {
++     if (uv_out[i * 2] == fxmin) uv_out[i * 2] += ST_BFFACSORT;
++     if (uv_out[i * 2] == fxmax) uv_out[i * 2] -= ST_BFFACSORT;
++     if (uv_out[i * 2 + 1] == fymin) uv_out[i * 2 + 1] += ST_BFFACSORT;
++     if (uv_out[i * 2 + 1] == fymax) uv_out[i * 2 + 1] -= ST_BFFACSORT;
++    }
++  }
++}
+ #endif
+ 
+ void assignTexture3(void)
+diff --git a/plugins/gpu-gles/gpuPrim.c b/plugins/gpu-gles/gpuPrim.c
+index f3254235..0945d4f1 100644
+--- a/plugins/gpu-gles/gpuPrim.c
++++ b/plugins/gpu-gles/gpuPrim.c
+@@ -3468,6 +3468,29 @@ void primPolyF4(unsigned char *baseAddr)
+  lx3 = sgpuData[8];
+  ly3 = sgpuData[9];
+ 
++#if defined(PCSX_LEGACY_GLES) && defined(OWNSCALE)
++ if (!iUseMask && !bUseMultiPass && pcsx_fast_compact_ready()) {
++  int16_t xy[8];
++  int rc = offset_compact(4, xy);
++  if (rc > 0) return;
++  if (rc == 0) {
++   bDrawTextured = FALSE;
++   bDrawSmoothShaded = FALSE;
++   SetRenderState(gpuData[0]);
++   SetRenderMode(gpuData[0], FALSE);
++   uint32_t c0 = (gpuData[0] & 0x00ffffffu) | ((uint32_t)ubGloColAlpha << 24);
++   /* Match PRIMdrawTri2(&vertex[0], &vertex[1], &vertex[2], &vertex[3]) vertex order (0,2,1,3). */
++   int16_t tx = xy[2], ty = xy[3];
++   xy[2] = xy[4]; xy[3] = xy[5];
++   xy[4] = tx;    xy[5] = ty;
++   if (pcsx_draw_compact_prim(4, xy, NULL, &c0, TRUE, FALSE)) {
++    iDrawnSomething = 1;
++    return;
++   }
++  }
++ }
++#endif
++
+  if(offset4()) return;
+ 
+  bDrawTextured = FALSE;
+@@ -3577,6 +3600,31 @@ void primPolyG4(unsigned char * baseAddr)
+  lx3 = sgpuData[14];
+  ly3 = sgpuData[15];
+ 
++#if defined(PCSX_LEGACY_GLES) && defined(OWNSCALE)
++ if (!iUseMask && !bUseMultiPass && pcsx_fast_compact_ready()) {
++  int16_t xy[8];
++  int rc = offset_compact(4, xy);
++  if (rc > 0) return;
++  if (rc == 0) {
++   bDrawTextured = FALSE;
++   bDrawSmoothShaded = TRUE;
++   SetRenderState(gpuData[0]);
++   SetRenderMode(gpuData[0], FALSE);
++   uint32_t a = (uint32_t)ubGloAlpha << 24;
++   uint32_t cols[4] = {
++    (gpuData[0] & 0x00ffffffu) | a,
++    (gpuData[2] & 0x00ffffffu) | a,
++    (gpuData[4] & 0x00ffffffu) | a,
++    (gpuData[6] & 0x00ffffffu) | a
++   };
++   if (pcsx_draw_compact_prim(4, xy, NULL, cols, FALSE, FALSE)) {
++    iDrawnSomething = 1;
++    return;
++   }
++  }
++ }
++#endif
++
+  if(offset4()) return;
+ 
+  bDrawTextured = FALSE;
+@@ -3793,6 +3841,50 @@ void primPolyFT3(unsigned char * baseAddr)
+  lx2 = sgpuData[10];
+  ly2 = sgpuData[11];
+ 
++#if defined(PCSX_LEGACY_GLES) && defined(OWNSCALE)
++ if (!iUseMask && !bUseMultiPass && !bUsingTWin && iFilterType <= 2 &&
++     ((dwActFixes & 0x10) || (lx0 != lx1 && lx0 != lx2 && lx1 != lx2)) &&
++     pcsx_fast_compact_ready()) {
++  int16_t xy[8];
++  int rc = offset_compact(3, xy);
++  if (rc > 0) return;
++  if (rc == 0) {
++   gl_ux[0] = gl_ux[3] = baseAddr[8];
++   gl_vy[0] = gl_vy[3] = baseAddr[9];
++   gl_ux[1] = baseAddr[16];
++   gl_vy[1] = baseAddr[17];
++   gl_ux[2] = baseAddr[24];
++   gl_vy[2] = baseAddr[25];
++   UpdateGlobalTP((unsigned short)(gpuData[4] >> 16));
++   ulClutID = gpuData[2] >> 16;
++   bDrawTextured = TRUE;
++   bDrawSmoothShaded = FALSE;
++   SetRenderState(gpuData[0]);
++   SetRenderMode(gpuData[0], FALSE);
++   float uv[8];
++   compact_atlas_uv(3, uv);
++   uint32_t c0;
++   if (bDrawNonShaded) {
++    c0 = 0x00ffffffu;
++   } else {
++    uint32_t attr = gpuData[0];
++    if ((dwActFixes & 4) && ((attr & 0x00ffffffu) == 0)) attr |= 0x007f7f7fu;
++    c0 = DoubleBGR2RGB(attr) & 0x00ffffffu;
++   }
++   c0 |= (uint32_t)ubGloAlpha << 24;
++   if (pcsx_draw_compact_prim(3, xy, uv, &c0, TRUE, TRUE)) {
++    if (ubOpaqueDraw) {
++     DEFOPAQUEON
++     pcsx_draw_compact_prim(3, xy, uv, &c0, TRUE, TRUE);
++     DEFOPAQUEOFF
++    }
++    iDrawnSomething = 1;
++    return;
++   }
++  }
++ }
++#endif
++
+  if(offset3()) return;
+     
+  // do texture UV coordinates stuff
+@@ -3857,6 +3949,59 @@ void primPolyFT3(unsigned char * baseAddr)
+ 
+ #define ST_FAC             255.99f
+ 
++#if defined(PCSX_LEGACY_GLES) && defined(OWNSCALE)
++static void rect_tex_align_uv(float uv[8])
++{
++ int UFlipped = FALSE, VFlipped = FALSE;
++ if (gTexName == gTexFrameName) return;
++ if (ly0 == ly1) {
++  if (!((lx1 == lx3 && ly3 == ly2 && lx2 == lx0) ||
++        (lx1 == lx2 && ly2 == ly3 && lx3 == lx0))) return;
++  if (ly0 < ly2) { if (uv[1] > uv[5]) VFlipped = 1; }
++  else           { if (uv[1] < uv[5]) VFlipped = 2; }
++ } else if (ly0 == ly2) {
++  if (!((lx2 == lx3 && ly3 == ly1 && lx1 == lx0) ||
++        (lx2 == lx1 && ly1 == ly3 && lx3 == lx0))) return;
++  if (ly0 < ly1) { if (uv[1] > uv[3]) VFlipped = 3; }
++  else           { if (uv[1] < uv[3]) VFlipped = 4; }
++ } else if (ly0 == ly3) {
++  if (!((lx3 == lx2 && ly2 == ly1 && lx1 == lx0) ||
++        (lx3 == lx1 && ly1 == ly2 && lx2 == lx0))) return;
++  if (ly0 < ly1) { if (uv[1] > uv[3]) VFlipped = 5; }
++  else           { if (uv[1] < uv[3]) VFlipped = 6; }
++ } else return;
++
++ if (lx0 == lx1) {
++  if (lx0 < lx2) { if (uv[0] > uv[4]) UFlipped = 1; }
++  else           { if (uv[0] < uv[4]) UFlipped = 2; }
++ } else if (lx0 == lx2) {
++  if (lx0 < lx1) { if (uv[0] > uv[2]) UFlipped = 3; }
++  else           { if (uv[0] < uv[2]) UFlipped = 4; }
++ } else if (lx0 == lx3) {
++  if (lx0 < lx1) { if (uv[0] > uv[2]) UFlipped = 5; }
++  else           { if (uv[0] < uv[2]) UFlipped = 6; }
++ }
++
++ const float d = 1.0f / ST_FAC;
++ switch (UFlipped) {
++  case 1: uv[4] += d; uv[6] += d; break;
++  case 2: uv[0] += d; uv[2] += d; break;
++  case 3: uv[2] += d; uv[6] += d; break;
++  case 4: uv[0] += d; uv[4] += d; break;
++  case 5: uv[2] += d; uv[4] += d; break;
++  case 6: uv[0] += d; uv[6] += d; break;
++ }
++ switch (VFlipped) {
++  case 1: uv[5] += d; uv[7] += d; break;
++  case 2: uv[1] += d; uv[3] += d; break;
++  case 3: uv[3] += d; uv[7] += d; break;
++  case 4: uv[1] += d; uv[5] += d; break;
++  case 5: uv[3] += d; uv[5] += d; break;
++  case 6: uv[1] += d; uv[7] += d; break;
++ }
++}
++#endif
++
+ void RectTexAlign(void)
+ {
+  int UFlipped = FALSE;
+@@ -4231,6 +4376,53 @@ void primPolyFT4(unsigned char * baseAddr)
+  lx3 = sgpuData[14];
+  ly3 = sgpuData[15];
+ 
++#if defined(PCSX_LEGACY_GLES) && defined(OWNSCALE)
++ if (!iUseMask && !bUseMultiPass && !bUsingTWin && iFilterType <= 2 &&
++     pcsx_fast_compact_ready()) {
++  int16_t xy[8];
++  int rc = offset_compact(4, xy);
++  if (rc > 0) return;
++  if (rc == 0) {
++   gl_vy[0] = baseAddr[9];
++   gl_vy[1] = baseAddr[17];
++   gl_vy[2] = baseAddr[25];
++   gl_vy[3] = baseAddr[33];
++   gl_ux[0] = baseAddr[8];
++   gl_ux[1] = baseAddr[16];
++   gl_ux[2] = baseAddr[24];
++   gl_ux[3] = baseAddr[32];
++   UpdateGlobalTP((unsigned short)(gpuData[4] >> 16));
++   ulClutID = (gpuData[2] >> 16);
++   bDrawTextured = TRUE;
++   bDrawSmoothShaded = FALSE;
++   SetRenderState(gpuData[0]);
++   SetRenderMode(gpuData[0], FALSE);
++   float uv[8];
++   compact_atlas_uv(4, uv);
++   if (ly0 == ly1 || ly0 == ly2 || ly0 == ly3)
++    rect_tex_align_uv(uv);
++   uint32_t c0;
++   if (bDrawNonShaded) {
++    c0 = 0x00ffffffu;
++   } else {
++    uint32_t attr = gpuData[0];
++    if ((dwActFixes & 4) && ((attr & 0x00ffffffu) == 0)) attr |= 0x007f7f7fu;
++    c0 = DoubleBGR2RGB(attr) & 0x00ffffffu;
++   }
++   c0 |= (uint32_t)ubGloAlpha << 24;
++   if (pcsx_draw_compact_prim(4, xy, uv, &c0, TRUE, TRUE)) {
++    if (ubOpaqueDraw) {
++     DEFOPAQUEON
++     pcsx_draw_compact_prim(4, xy, uv, &c0, TRUE, TRUE);
++     DEFOPAQUEOFF
++    }
++    iDrawnSomething = 1;
++    return;
++   }
++  }
++ }
++#endif
++
+  if(offset4()) return;
+ 
+  gl_vy[0]=baseAddr[9];//((gpuData[2]>>8)&0xff);
+@@ -4317,6 +4509,50 @@ void primPolyGT3(unsigned char *baseAddr)
+  lx2 = sgpuData[14];
+  ly2 = sgpuData[15];
+ 
++#if defined(PCSX_LEGACY_GLES) && defined(OWNSCALE)
++ if (!iUseMask && !bUseMultiPass && !bUsingTWin && iFilterType <= 2 &&
++     pcsx_fast_compact_ready()) {
++  int16_t xy[8];
++  int rc = offset_compact(3, xy);
++  if (rc > 0) return;
++  if (rc == 0) {
++   gl_ux[0] = gl_ux[3] = baseAddr[8];
++   gl_vy[0] = gl_vy[3] = baseAddr[9];
++   gl_ux[1] = baseAddr[20];
++   gl_vy[1] = baseAddr[21];
++   gl_ux[2] = baseAddr[32];
++   gl_vy[2] = baseAddr[33];
++   UpdateGlobalTP((unsigned short)(gpuData[5] >> 16));
++   ulClutID = (gpuData[2] >> 16);
++   bDrawTextured = TRUE;
++   bDrawSmoothShaded = TRUE;
++   SetRenderState(gpuData[0]);
++   SetRenderMode(gpuData[0], FALSE);
++   float uv[8];
++   compact_atlas_uv(3, uv);
++   uint32_t a = (uint32_t)ubGloAlpha << 24;
++   uint32_t cols[4];
++   int flat = bDrawNonShaded != FALSE;
++   if (flat) {
++    cols[0] = 0x00ffffffu | a;
++   } else {
++    cols[0] = (DoubleBGR2RGB(gpuData[0]) & 0x00ffffffu) | a;
++    cols[1] = (DoubleBGR2RGB(gpuData[3]) & 0x00ffffffu) | a;
++    cols[2] = (DoubleBGR2RGB(gpuData[6]) & 0x00ffffffu) | a;
++   }
++   if (pcsx_draw_compact_prim(3, xy, uv, cols, flat, TRUE)) {
++    if (ubOpaqueDraw) {
++     DEFOPAQUEON
++     pcsx_draw_compact_prim(3, xy, uv, cols, flat, TRUE);
++     DEFOPAQUEOFF
++    }
++    iDrawnSomething = 1;
++    return;
++   }
++  }
++ }
++#endif
++
+  if(offset3()) return;
+ 
+  // do texture stuff
+@@ -4426,6 +4662,31 @@ void primPolyG3(unsigned char *baseAddr)
+  lx2 = sgpuData[10];
+  ly2 = sgpuData[11];
+ 
++#if defined(PCSX_LEGACY_GLES) && defined(OWNSCALE)
++ if (!iUseMask && !bUseMultiPass && pcsx_fast_compact_ready()) {
++  int16_t xy[8];
++  int rc = offset_compact(3, xy);
++  if (rc > 0) return;
++  if (rc == 0) {
++   bDrawTextured = FALSE;
++   bDrawSmoothShaded = TRUE;
++   SetRenderState(gpuData[0]);
++   SetRenderMode(gpuData[0], FALSE);
++   uint32_t a = (uint32_t)ubGloColAlpha << 24;
++   uint32_t cols[4] = {
++    (gpuData[0] & 0x00ffffffu) | a,
++    (gpuData[2] & 0x00ffffffu) | a,
++    (gpuData[4] & 0x00ffffffu) | a,
++    0
++   };
++   if (pcsx_draw_compact_prim(3, xy, NULL, cols, FALSE, FALSE)) {
++    iDrawnSomething = 1;
++    return;
++   }
++  }
++ }
++#endif
++
+  if(offset3()) return;
+ 
+  bDrawTextured = FALSE;
+@@ -4473,6 +4734,56 @@ void primPolyGT4(unsigned char *baseAddr)
+  lx3 = sgpuData[20];
+  ly3 = sgpuData[21];
+ 
++#if defined(PCSX_LEGACY_GLES) && defined(OWNSCALE)
++ if (!iUseMask && !bUseMultiPass && !bUsingTWin && iFilterType <= 2 &&
++     pcsx_fast_compact_ready()) {
++  int16_t xy[8];
++  int rc = offset_compact(4, xy);
++  if (rc > 0) return;
++  if (rc == 0) {
++   gl_ux[0] = baseAddr[8];
++   gl_vy[0] = baseAddr[9];
++   gl_ux[1] = baseAddr[20];
++   gl_vy[1] = baseAddr[21];
++   gl_ux[2] = baseAddr[32];
++   gl_vy[2] = baseAddr[33];
++   gl_ux[3] = baseAddr[44];
++   gl_vy[3] = baseAddr[45];
++   UpdateGlobalTP((unsigned short)(gpuData[5] >> 16));
++   ulClutID = (gpuData[2] >> 16);
++   bDrawTextured = TRUE;
++   bDrawSmoothShaded = TRUE;
++   SetRenderState(gpuData[0]);
++   SetRenderMode(gpuData[0], FALSE);
++   float uv[8];
++   compact_atlas_uv(4, uv);
++   if (ly0 == ly1 || ly0 == ly2 || ly0 == ly3)
++    rect_tex_align_uv(uv);
++   uint32_t a = (uint32_t)ubGloAlpha << 24;
++   uint32_t cols[4];
++   int flat = bDrawNonShaded != FALSE;
++   if (flat) {
++    cols[0] = 0x00ffffffu | a;
++   } else {
++    cols[0] = (DoubleBGR2RGB(gpuData[0]) & 0x00ffffffu) | a;
++    cols[1] = (DoubleBGR2RGB(gpuData[3]) & 0x00ffffffu) | a;
++    cols[2] = (DoubleBGR2RGB(gpuData[6]) & 0x00ffffffu) | a;
++    cols[3] = (DoubleBGR2RGB(gpuData[9]) & 0x00ffffffu) | a;
++   }
++   if (pcsx_draw_compact_prim(4, xy, uv, cols, flat, TRUE)) {
++    if (ubOpaqueDraw) {
++     ubGloAlpha = ubGloColAlpha = 0xff;
++     DEFOPAQUEON
++     pcsx_draw_compact_prim(4, xy, uv, cols, flat, TRUE);
++     DEFOPAQUEOFF
++    }
++    iDrawnSomething = 1;
++    return;
++   }
++  }
++ }
++#endif
++
+  if(offset4()) return;
+ 
+  // do texture stuff
+@@ -4591,6 +4902,25 @@ void primPolyF3(unsigned char *baseAddr)
+  lx2 = sgpuData[6];
+  ly2 = sgpuData[7];
+ 
++#if defined(PCSX_LEGACY_GLES) && defined(OWNSCALE)
++ if (!iUseMask && !bUseMultiPass && pcsx_fast_compact_ready()) {
++  int16_t xy[8];
++  int rc = offset_compact(3, xy);
++  if (rc > 0) return;
++  if (rc == 0) {
++   bDrawTextured = FALSE;
++   bDrawSmoothShaded = FALSE;
++   SetRenderState(gpuData[0]);
++   SetRenderMode(gpuData[0], FALSE);
++   uint32_t c0 = (gpuData[0] & 0x00ffffffu) | ((uint32_t)ubGloColAlpha << 24);
++   if (pcsx_draw_compact_prim(3, xy, NULL, &c0, TRUE, FALSE)) {
++    iDrawnSomething = 1;
++    return;
++   }
++  }
++ }
++#endif
++
+  if(offset3()) return;
+ 
+  bDrawTextured     = FALSE;
+diff --git a/plugins/gpu-gles/gpuTexture.c b/plugins/gpu-gles/gpuTexture.c
+index 43215102..49d077eb 100644
+--- a/plugins/gpu-gles/gpuTexture.c
++++ b/plugins/gpu-gles/gpuTexture.c
+@@ -212,10 +212,12 @@ GLubyte *                texturepart=NULL;
+ GLubyte *                texturebuffer=NULL;
+ unsigned int             g_x1,g_y1,g_x2,g_y2;
+ unsigned char            ubOpaqueDraw=0;
++static textureSubCacheEntryS *pcsx_last_subtex;
++static unsigned pcsx_lookup_gen = 1;
++static inline void pcsx_bump_lookup_gen(void) { if (!++pcsx_lookup_gen) pcsx_lookup_gen = 1; }
+ #ifdef PCSX_LEGACY_GLES
+ static unsigned char g_last_subtex_no_cutout;
+ static unsigned char g_last_subtex_stp1;
+-static textureSubCacheEntryS *pcsx_last_subtex;
+ #endif
+ 
+ unsigned short MAXTPAGES     = 32;
+@@ -635,6 +637,7 @@ void CleanupTextureStore()
+   glError();
+  gTexBlurName=0;                                       // no more movie tex
+  //----------------------------------------------------//
++ pcsx_bump_lookup_gen();
+  for(i=0;i<3;i++)                                    // -> loop
+   for(j=0;j<MAXTPAGES;j++)                           // loop tex pages
+    {
+@@ -659,9 +662,6 @@ void CleanupTextureStore()
+ // Reset textures in game...
+ ////////////////////////////////////////////////////////////////////////
+ 
+-static unsigned pcsx_lookup_gen = 1;
+-static inline void pcsx_bump_lookup_gen(void) { if (!++pcsx_lookup_gen) pcsx_lookup_gen = 1; }
+-
+ void ResetTextureArea(BOOL bDelTex)
+ {
+  int i,j;textureSubCacheEntryS * tss;EXLong * lu;
+@@ -3795,6 +3795,7 @@ unsigned char * CheckTextureInSubSCache(int TextureMode,unsigned int GivenClutId
+ 
+          ubOpaqueDraw=tsb->Opaque;
+          *pCache=tsb->cTexID;
++         pcsx_last_subtex = tsb;
+ #ifdef PCSX_LEGACY_GLES
+          pcsx_set_texture_opaque(tsb->no_cutout & 1);
+          pcsx_set_tex_stp((tsb->no_cutout & 2) != 0);
+@@ -3978,7 +3979,7 @@ ENDLOOP:
+  if(ul)
+   {
+    //////////////////////////////////////////////////////
+-
++   pcsx_bump_lookup_gen();
+     {
+      dwTexPageComp=0;
+ 
+@@ -4051,9 +4052,7 @@ ENDLOOP:
+  XTexS=rfree.c[3];
+  YTexS=rfree.c[1];
+ 
+-#ifdef PCSX_LEGACY_GLES
+  pcsx_last_subtex = tsx;
+-#endif
+  return &tsx->Opaque;
+ }
+                    
+@@ -4366,25 +4365,91 @@ GLuint SelectSubTextureS(int TextureMode, unsigned int GivenClutId)
+  if(ma1>ma2) gl_ux[4]=ma1; 
+  else        gl_ux[4]=ma2;
+ 
++ if(TextureMode==2 && iFrameTexType && Fake15BitTexture())
++  {
++#ifdef PCSX_LEGACY_GLES
++   pcsx_set_texture_opaque(0);
++   pcsx_set_tex_stp(0);
++#endif
++   return (GLuint)gTexName;
++  }
++
++ struct pcsx_subtex_fast {
++  const textureSubCacheEntryS *entry;
++  uint32_t gen;
++  uint32_t raw_clut;
++  uint32_t full_clut;
++  uint32_t row_epoch0;
++  uint32_t row_epoch1;
++  uint16_t page;
++  uint8_t mode;
++  uint8_t semi_trans;
++ };
++ static struct pcsx_subtex_fast subtex_mru;
++ static struct pcsx_subtex_fast subtex_fast[64];
++ uint32_t raw_clut = (TextureMode == 2) ? 0u : (GivenClutId & CLUTMASK);
++ cx = (TextureMode == 2) ? 0 : (short)((GivenClutId << 4) & 0x3F0);
++ cy = (TextureMode == 2) ? 0 : (short)((GivenClutId >> 6) & CLUTYMASK);
++ unsigned row0_idx = (unsigned)cy & 1023u;
++ unsigned row1_idx = (TextureMode == 1 && cx > 768) ? (((unsigned)cy + 1u) & 1023u) : row0_idx;
++ uint32_t e0 = 0, e1 = 0;
++ if (TextureMode != 2) {
++  e0 = pcsx_clut_row_epoch[row0_idx];
++  e1 = (row1_idx == row0_idx) ? e0 : pcsx_clut_row_epoch[row1_idx];
++ }
++ unsigned fast_idx = ((raw_clut ^ ((unsigned)GlobalTexturePage << 5) ^ ((unsigned)TextureMode << 12) ^ ((unsigned)DrawSemiTrans << 14)) * 2654435761u) >> 26;
++ if (pcsx_texture_lookup) {
++  EXLong npos;
++  npos.l = *((unsigned int *)&gl_ux[4]);
++  struct pcsx_subtex_fast *cand = &subtex_mru;
++  const textureSubCacheEntryS *e = cand->entry;
++  if (!(e && cand->gen == pcsx_lookup_gen &&
++        cand->page == (uint16_t)GlobalTexturePage &&
++        cand->mode == (uint8_t)TextureMode &&
++        cand->semi_trans == (uint8_t)DrawSemiTrans &&
++        cand->raw_clut == raw_clut &&
++        e->ClutID == cand->full_clut &&
++        (TextureMode == 2 || (cand->row_epoch0 == e0 && cand->row_epoch1 == e1)) &&
++        INCHECK(e->pos, npos))) {
++   cand = &subtex_fast[fast_idx];
++   e = cand->entry;
++   if (e && cand->gen == pcsx_lookup_gen &&
++       cand->page == (uint16_t)GlobalTexturePage &&
++       cand->mode == (uint8_t)TextureMode &&
++       cand->semi_trans == (uint8_t)DrawSemiTrans &&
++       cand->raw_clut == raw_clut &&
++       e->ClutID == cand->full_clut &&
++       (TextureMode == 2 || (cand->row_epoch0 == e0 && cand->row_epoch1 == e1)) &&
++       INCHECK(e->pos, npos)) {
++    subtex_mru = *cand;
++   } else {
++    cand = NULL;
++   }
++  }
++  if (cand) {
++   unsigned char sx = e->pos.c[3] - e->posTX;
++   unsigned char sy = e->pos.c[1] - e->posTY;
++   gl_ux[0] -= sx; gl_ux[1] -= sx; gl_ux[2] -= sx; gl_ux[3] -= sx;
++   gl_vy[0] -= sy; gl_vy[1] -= sy; gl_vy[2] -= sy; gl_vy[3] -= sy;
++   ubOpaqueDraw = e->Opaque;
++   usLRUTexPage = iCache = e->cTexID;
++   pcsx_last_subtex = (textureSubCacheEntryS *)e;
++#ifdef PCSX_LEGACY_GLES
++   pcsx_set_texture_opaque(e->no_cutout & 1);
++   pcsx_set_tex_stp((e->no_cutout & 2) != 0);
++#endif
++   return uiStexturePage[iCache];
++  }
++ }
++
+  // get clut infos in one 32 bit val
+ 
+  if(TextureMode==2)                                    // no clut here
+   {
+-   GivenClutId=CLUTUSED|(DrawSemiTrans<<30);cx=cy=0;
+- 
+-   if(iFrameTexType && Fake15BitTexture()) 
+-    {
+-#ifdef PCSX_LEGACY_GLES
+-     pcsx_set_texture_opaque(0);
+-     pcsx_set_tex_stp(0);
+-#endif
+-     return (GLuint)gTexName;
+-    }
++   GivenClutId=CLUTUSED|(DrawSemiTrans<<30);
+   }           
+  else 
+   {
+-   cx=((GivenClutId << 4) & 0x3F0);                    // but here
+-   cy=((GivenClutId >> 6) & CLUTYMASK);
+    GivenClutId=(GivenClutId&CLUTMASK)|(DrawSemiTrans<<30)|CLUTUSED;
+ 
+    // palette check sum.. removed MMX asm, this easy func works as well
+@@ -4395,7 +4460,7 @@ GLuint SelectSubTextureS(int TextureMode, unsigned int GivenClutId)
+      static struct palette_tag { uint32_t epoch; unsigned key, sum; } tags[1024];
+      unsigned key = (cy * 1024u + cx) * 2u + TextureMode;
+      struct palette_tag *tag = &tags[(key * 2654435761u) >> 22];
+-     uint32_t row_epoch = pcsx_clut_row_epoch[cy & 1023];
++     uint32_t row_epoch = (row1_idx == row0_idx) ? e0 : (e0 ^ (e1 << 16) ^ (e1 >> 16));
+      ++pcsx_clut_checks;
+      if (pcsx_clut_cache && tag->epoch == row_epoch && tag->key == key) {
+       ++pcsx_clut_hits;
+@@ -4424,21 +4489,29 @@ GLuint SelectSubTextureS(int TextureMode, unsigned int GivenClutId)
+    OPtr=CheckTextureInSubSCache(TextureMode,GivenClutId,&iCache);
+   }
+ 
+- // found? fine
+  usLRUTexPage=iCache;
+- if(!OPtr) return uiStexturePage[iCache];
+-
+- // not found? upload texture and store infos in cache
+- gTexName=uiStexturePage[iCache];
+- LoadSubTexFn(GlobalTexturePage,TextureMode,cx,cy);
+- uiStexturePage[iCache]=gTexName;
+- *OPtr=ubOpaqueDraw;
++ if(OPtr)
++  {
++   // not found? upload texture and store infos in cache
++   gTexName=uiStexturePage[iCache];
++   LoadSubTexFn(GlobalTexturePage,TextureMode,cx,cy);
++   uiStexturePage[iCache]=gTexName;
++   *OPtr=ubOpaqueDraw;
+ #ifdef PCSX_LEGACY_GLES
+- pcsx_last_subtex->no_cutout = g_last_subtex_no_cutout;
+- pcsx_set_texture_opaque(g_last_subtex_no_cutout & 1);
+- pcsx_set_tex_stp((g_last_subtex_no_cutout & 2) != 0);
++   pcsx_last_subtex->no_cutout = g_last_subtex_no_cutout;
++   pcsx_set_texture_opaque(g_last_subtex_no_cutout & 1);
++   pcsx_set_tex_stp((g_last_subtex_no_cutout & 2) != 0);
+ #endif
+- return (GLuint) gTexName;
++  }
++ if (pcsx_texture_lookup && pcsx_last_subtex) {
++  struct pcsx_subtex_fast entry_info = {
++   pcsx_last_subtex, pcsx_lookup_gen, raw_clut, GivenClutId,
++   e0, e1, (uint16_t)GlobalTexturePage, (uint8_t)TextureMode, (uint8_t)DrawSemiTrans
++  };
++  subtex_mru = entry_info;
++  subtex_fast[fast_idx] = entry_info;
++ }
++ return uiStexturePage[iCache];
+ }
+ 
+ /////////////////////////////////////////////////////////////////////////////

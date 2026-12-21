@@ -1,0 +1,233 @@
+diff --git a/libretro-common/glsm/glsm.c b/libretro-common/glsm/glsm.c
+index b3e8c60..bd7fa6c 100644
+--- a/libretro-common/glsm/glsm.c
++++ b/libretro-common/glsm/glsm.c
+@@ -52,7 +52,6 @@ PFNGLCOPYIMAGESUBDATAPROC m_glCopyImageSubData;
+ #endif
+ 
+ #define MAX_FRAMEBUFFERS 128000
+-#define MAX_UNIFORMS 1024
+ 
+ #if 0
+ extern retro_log_printf_t log_cb;
+@@ -241,18 +240,6 @@ struct gl_cached_state
+    int cap_translate[SGL_CAP_MAX];
+ };
+ 
+-struct gl_program_uniforms
+-{
+-   GLfloat uniform1f;
+-   GLfloat uniform2f[2];
+-   GLfloat uniform3f[3];
+-   GLfloat uniform4f[4];
+-   GLint uniform1i;
+-   GLint uniform2i[2];
+-   GLint uniform3i[3];
+-   GLint uniform4i[4];
+-};
+-
+ struct gl_framebuffers
+ {
+    int draw_buf_set;
+@@ -267,7 +254,6 @@ struct retro_hw_render_callback hw_render;
+ static struct gl_cached_state gl_state;
+ 
+ static bool copy_image_support = 0;
+-static struct gl_program_uniforms program_uniforms[MAX_UNIFORMS][MAX_UNIFORMS];
+ static struct gl_framebuffers* framebuffers[MAX_FRAMEBUFFERS];
+ 
+ static GLenum active_texture;
+@@ -986,7 +972,8 @@ void rglFramebufferTexture2D(GLenum target, GLenum attachment,
+    else if (target == GL_READ_FRAMEBUFFER)
+       type = 1;
+ #endif
+-   if (gl_state.framebuf[type].desired_location < MAX_FRAMEBUFFERS) {
++   if (gl_state.framebuf[type].desired_location < MAX_FRAMEBUFFERS &&
++       framebuffers[gl_state.framebuf[type].desired_location] != NULL) {
+       framebuffers[gl_state.framebuf[type].desired_location]->target = textarget;
+       if (attachment == GL_COLOR_ATTACHMENT0) {
+          if (framebuffers[gl_state.framebuf[type].desired_location]->color_attachment != texture) {
+@@ -1219,7 +1206,8 @@ void rglFramebufferRenderbuffer(GLenum target, GLenum attachment,
+    else if (target == GL_READ_FRAMEBUFFER)
+       type = 1;
+ #endif
+-   if (gl_state.framebuf[type].desired_location < MAX_FRAMEBUFFERS) {
++   if (gl_state.framebuf[type].desired_location < MAX_FRAMEBUFFERS &&
++       framebuffers[gl_state.framebuf[type].desired_location] != NULL) {
+       framebuffers[gl_state.framebuf[type].desired_location]->target = renderbuffertarget;
+       if (attachment == GL_COLOR_ATTACHMENT0) {
+          if (framebuffers[gl_state.framebuf[type].desired_location]->color_attachment != renderbuffer) {
+@@ -1665,11 +1653,8 @@ GLuint rglCreateProgram(void)
+ #ifdef GLSM_DEBUG
+    log_cb(RETRO_LOG_INFO, "glCreateProgram.\n");
+ #endif
+-   GLuint temp = glCreateProgram();
+-   int i;
+-   for (i = 0; i < MAX_UNIFORMS; ++i)
+-      memset(&program_uniforms[temp][i], 0, sizeof(struct gl_program_uniforms));
+-   return temp;
++   /* Program names and uniform locations are opaque driver values. */
++   return glCreateProgram();
+ }
+ 
+ /*
+@@ -1965,10 +1950,7 @@ void rglUniform1f(GLint location, GLfloat v0)
+ #ifdef GLSM_DEBUG
+    log_cb(RETRO_LOG_INFO, "glUniform1f.\n");
+ #endif
+-   if (program_uniforms[gl_state.program][location].uniform1f != v0) {
+-      glUniform1f(location, v0);
+-      program_uniforms[gl_state.program][location].uniform1f = v0;
+-   }
++   glUniform1f(location, v0);
+ }
+ 
+ /*
+@@ -1982,10 +1964,7 @@ void rglUniform1fv(GLint location,  GLsizei count,  const GLfloat *value)
+ #ifdef GLSM_DEBUG
+    log_cb(RETRO_LOG_INFO, "glUniform1fv.\n");
+ #endif
+-   if (program_uniforms[gl_state.program][location].uniform1f != value[0]) {
+-      glUniform1fv(location, count, value);
+-      program_uniforms[gl_state.program][location].uniform1f = value[0];
+-   }
++   glUniform1fv(location, count, value);
+ }
+ 
+ /*
+@@ -1999,10 +1978,7 @@ void rglUniform1iv(GLint location,  GLsizei count,  const GLint *value)
+ #ifdef GLSM_DEBUG
+    log_cb(RETRO_LOG_INFO, "glUniform1iv.\n");
+ #endif
+-   if (program_uniforms[gl_state.program][location].uniform1i != value[0]) {
+-      glUniform1iv(location, count, value);
+-      program_uniforms[gl_state.program][location].uniform1i = value[0];
+-   }
++   glUniform1iv(location, count, value);
+ }
+ 
+ void rglClearBufferfv( 	GLenum buffer,
+@@ -2090,10 +2066,7 @@ void rglUniform1i(GLint location, GLint v0)
+ #ifdef GLSM_DEBUG
+    log_cb(RETRO_LOG_INFO, "glUniform1i.\n");
+ #endif
+-   if (program_uniforms[gl_state.program][location].uniform1i != v0) {
+-      glUniform1i(location, v0);
+-      program_uniforms[gl_state.program][location].uniform1i = v0;
+-   }
++   glUniform1i(location, v0);
+ }
+ 
+ /*
+@@ -2107,11 +2080,7 @@ void rglUniform2f(GLint location, GLfloat v0, GLfloat v1)
+ #ifdef GLSM_DEBUG
+    log_cb(RETRO_LOG_INFO, "glUniform2f.\n");
+ #endif
+-   if (program_uniforms[gl_state.program][location].uniform2f[0] != v0 || program_uniforms[gl_state.program][location].uniform2f[1] != v1) {
+-      glUniform2f(location, v0, v1);
+-      program_uniforms[gl_state.program][location].uniform2f[0] = v0;
+-      program_uniforms[gl_state.program][location].uniform2f[1] = v1;
+-   }
++   glUniform2f(location, v0, v1);
+ }
+ 
+ /*
+@@ -2125,11 +2094,7 @@ void rglUniform2i(GLint location, GLint v0, GLint v1)
+ #ifdef GLSM_DEBUG
+    log_cb(RETRO_LOG_INFO, "glUniform2i.\n");
+ #endif
+-   if (program_uniforms[gl_state.program][location].uniform2i[0] != v0 || program_uniforms[gl_state.program][location].uniform2i[1] != v1) {
+-      glUniform2i(location, v0, v1);
+-      program_uniforms[gl_state.program][location].uniform2i[0] = v0;
+-      program_uniforms[gl_state.program][location].uniform2i[1] = v1;
+-   }
++   glUniform2i(location, v0, v1);
+ }
+ 
+ /*
+@@ -2143,11 +2108,7 @@ void rglUniform2fv(GLint location, GLsizei count, const GLfloat *value)
+ #ifdef GLSM_DEBUG
+    log_cb(RETRO_LOG_INFO, "glUniform2fv.\n");
+ #endif
+-   if (program_uniforms[gl_state.program][location].uniform2f[0] != value[0] || program_uniforms[gl_state.program][location].uniform2f[1] != value[1]) {
+-      glUniform2fv(location, count, value);
+-      program_uniforms[gl_state.program][location].uniform2f[0] = value[0];
+-      program_uniforms[gl_state.program][location].uniform2f[1] = value[1];
+-   }
++   glUniform2fv(location, count, value);
+ }
+ 
+ /*
+@@ -2161,12 +2122,7 @@ void rglUniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2)
+ #ifdef GLSM_DEBUG
+    log_cb(RETRO_LOG_INFO, "glUniform3f.\n");
+ #endif
+-   if (program_uniforms[gl_state.program][location].uniform3f[0] != v0 || program_uniforms[gl_state.program][location].uniform3f[1] != v1 || program_uniforms[gl_state.program][location].uniform3f[2] != v2) {
+-      glUniform3f(location, v0, v1, v2);
+-      program_uniforms[gl_state.program][location].uniform3f[0] = v0;
+-      program_uniforms[gl_state.program][location].uniform3f[1] = v1;
+-      program_uniforms[gl_state.program][location].uniform3f[2] = v2;
+-   }
++   glUniform3f(location, v0, v1, v2);
+ }
+ 
+ /*
+@@ -2180,12 +2136,7 @@ void rglUniform3fv(GLint location, GLsizei count, const GLfloat *value)
+ #ifdef GLSM_DEBUG
+    log_cb(RETRO_LOG_INFO, "glUniform3fv.\n");
+ #endif
+-   if (program_uniforms[gl_state.program][location].uniform3f[0] != value[0] || program_uniforms[gl_state.program][location].uniform3f[1] != value[1] || program_uniforms[gl_state.program][location].uniform3f[2] != value[2]) {
+-      glUniform3fv(location, count, value);
+-      program_uniforms[gl_state.program][location].uniform3f[0] = value[0];
+-      program_uniforms[gl_state.program][location].uniform3f[1] = value[1];
+-      program_uniforms[gl_state.program][location].uniform3f[2] = value[2];
+-   }
++   glUniform3fv(location, count, value);
+ }
+ 
+ /*
+@@ -2199,13 +2150,7 @@ void rglUniform4i(GLint location, GLint v0, GLint v1, GLint v2, GLint v3)
+ #ifdef GLSM_DEBUG
+    log_cb(RETRO_LOG_INFO, "glUniform4i.\n");
+ #endif
+-   if (program_uniforms[gl_state.program][location].uniform4i[0] != v0 || program_uniforms[gl_state.program][location].uniform4i[1] != v1 || program_uniforms[gl_state.program][location].uniform4i[2] != v2 || program_uniforms[gl_state.program][location].uniform4i[3] != v3) {
+-      glUniform4i(location, v0, v1, v2, v3);
+-      program_uniforms[gl_state.program][location].uniform4i[0] = v0;
+-      program_uniforms[gl_state.program][location].uniform4i[1] = v1;
+-      program_uniforms[gl_state.program][location].uniform4i[2] = v2;
+-      program_uniforms[gl_state.program][location].uniform4i[3] = v3;
+-   }
++   glUniform4i(location, v0, v1, v2, v3);
+ }
+ 
+ /*
+@@ -2219,13 +2164,7 @@ void rglUniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3
+ #ifdef GLSM_DEBUG
+    log_cb(RETRO_LOG_INFO, "glUniform4f.\n");
+ #endif
+-   if (program_uniforms[gl_state.program][location].uniform4f[0] != v0 || program_uniforms[gl_state.program][location].uniform4f[1] != v1 || program_uniforms[gl_state.program][location].uniform4f[2] != v2 || program_uniforms[gl_state.program][location].uniform4f[3] != v3) {
+-      glUniform4f(location, v0, v1, v2, v3);
+-      program_uniforms[gl_state.program][location].uniform4f[0] = v0;
+-      program_uniforms[gl_state.program][location].uniform4f[1] = v1;
+-      program_uniforms[gl_state.program][location].uniform4f[2] = v2;
+-      program_uniforms[gl_state.program][location].uniform4f[3] = v3;
+-   }
++   glUniform4f(location, v0, v1, v2, v3);
+ }
+ 
+ /*
+@@ -2239,13 +2178,7 @@ void rglUniform4fv(GLint location, GLsizei count, const GLfloat *value)
+ #ifdef GLSM_DEBUG
+    log_cb(RETRO_LOG_INFO, "glUniform4fv.\n");
+ #endif
+-   if (program_uniforms[gl_state.program][location].uniform4f[0] != value[0] || program_uniforms[gl_state.program][location].uniform4f[1] != value[1] || program_uniforms[gl_state.program][location].uniform4f[2] != value[2] || program_uniforms[gl_state.program][location].uniform4f[3] != value[3]) {
+-      glUniform4fv(location, count, value);
+-      program_uniforms[gl_state.program][location].uniform4f[0] = value[0];
+-      program_uniforms[gl_state.program][location].uniform4f[1] = value[1];
+-      program_uniforms[gl_state.program][location].uniform4f[2] = value[2];
+-      program_uniforms[gl_state.program][location].uniform4f[3] = value[3];
+-   }
++   glUniform4fv(location, count, value);
+ }
+ 
+ /*

@@ -1,0 +1,165 @@
+--- a/plugins/gpu-gles/gpuTexture.c
++++ b/plugins/gpu-gles/gpuTexture.c
+@@ -177,4 +177,5 @@
+  unsigned char   cTexID;
+  unsigned char   Opaque;
++ unsigned char   no_cutout;
+ } textureSubCacheEntryS;
+ 
+@@ -203,3 +204,8 @@
+ unsigned char            ubOpaqueDraw=0;
++#ifdef PCSX_LEGACY_GLES
++static unsigned char g_last_subtex_no_cutout;
++static unsigned char g_last_subtex_stp1;
++static textureSubCacheEntryS *pcsx_last_subtex;
++#endif
+ 
+ unsigned short MAXTPAGES     = 32;
+@@ -2706,4 +2712,62 @@
+  pcsx_prep_texture_finish(unpack_start, mode, dx * dy, neon_pixels, neon_palette);
++ g_last_subtex_stp1 = 0;
++ if (!DrawSemiTrans) {
++  if (mode == 2) {
++   unsigned char p0 = 0, p1 = 0;
++   for (column = 0; column < dy && !p0; ++column) {
++    const unsigned short *w = psxVuw + start + ((y1 + column) << 10) + x1;
++    for (row = 0; row < dx; ++row) {
++     unsigned short v = w[row];
++     if (v) { if (v & 0x8000) p1 = 1; else { p0 = 1; break; } }
++    }
++   }
++   if (p1 && !p0) g_last_subtex_stp1 = 1;
++  } else if (mode == 0 || mode == 1) {
++   const unsigned short *pal = psxVuw + palstart;
++   unsigned n = mode ? 256u : 16u;
++   unsigned char has0 = 0, has1 = 0;
++   for (unsigned k = 0; k < n; ++k) {
++    unsigned short v = pal[k];
++    if (v) { if (v & 0x8000) has1 = 1; else has0 = 1; }
++   }
++   if (has1 && !has0) {
++    g_last_subtex_stp1 = 1;
++   } else if (has0 && has1 && !GlobalTextIL) {
++    unsigned char p0 = 0, p1 = 0;
++    if (mode == 1) {
++     for (column = 0; column < dy && !p0; ++column) {
++      const unsigned char *c = psxVub + start + ((y1 + column) << 11) + x1;
++      for (row = 0; row < dx; ++row) {
++       unsigned short v = pal[c[row]];
++       if (v) { if (v & 0x8000) p1 = 1; else { p0 = 1; break; } }
++      }
++     }
++    } else {
++     for (column = y1; column <= y2 && !p0; ++column) {
++      const unsigned char *c = psxVub + start + (column << 11) + sxh;
++      unsigned int r = x1;
++      if (sxm) {
++       unsigned short v = pal[(*c++ >> 4) & 0xf];
++       if (v) { if (v & 0x8000) p1 = 1; else { p0 = 1; break; } }
++       ++r;
++      }
++      for (; r + 1 <= x2; r += 2, ++c) {
++       unsigned char b = *c;
++       unsigned short v0 = pal[b & 0xf], v1 = pal[(b >> 4) & 0xf];
++       if (v0) { if (v0 & 0x8000) p1 = 1; else p0 = 1; }
++       if (v1) { if (v1 & 0x8000) p1 = 1; else p0 = 1; }
++       if (p0) break;
++      }
++      if (!p0 && r <= x2) {
++       unsigned short v = pal[*c & 0xf];
++       if (v) { if (v & 0x8000) p1 = 1; else p0 = 1; }
++      }
++     }
++    }
++    if (p1 && !p0) g_last_subtex_stp1 = 1;
++   }
++  }
++ }
+ #endif
+ 
+  x2a=dx+xalign;
+@@ -3491,4 +3553,23 @@
+  else glBindTexture(GL_TEXTURE_2D, gTexName); glError();
+
++#ifdef PCSX_LEGACY_GLES
++ {
++  unsigned char all_opaque = 1;
++  const uint8_t *p = (const uint8_t *)texturepart;
++  size_t count = (size_t)DXTexS * DYTexS;
++  size_t k = 0;
++  uint8x16_t min_a = vdupq_n_u8(0xff);
++  for (; k + 16 <= count; k += 16, p += 64) {
++   uint8x16x4_t px = vld4q_u8(p);
++   min_a = vminq_u8(min_a, px.val[3]);
++  }
++  uint8x8_t m8 = vmin_u8(vget_low_u8(min_a), vget_high_u8(min_a));
++  if (vget_lane_u64(vreinterpret_u64_u8(m8), 0) != ~0ULL) all_opaque = 0;
++  for (; all_opaque && k < count; ++k, p += 4)
++   if (p[3] != 0xff) all_opaque = 0;
++  unsigned char stp1 = DrawSemiTrans ? (ubOpaqueDraw == 0) : g_last_subtex_stp1;
++  g_last_subtex_no_cutout = all_opaque | (stp1 ? 2 : 0);
++ }
++#endif
+  glTexSubImage2D(GL_TEXTURE_2D, 0, XTexS, YTexS,
+                  DXTexS, DYTexS,
+@@ -3600,4 +3683,8 @@
+          ubOpaqueDraw=tsb->Opaque;
+          *pCache=tsb->cTexID;
++#ifdef PCSX_LEGACY_GLES
++         pcsx_set_texture_opaque(tsb->no_cutout & 1);
++         pcsx_set_tex_stp((tsb->no_cutout & 2) != 0);
++#endif
+          return NULL;
+         }
+@@ -3850,4 +3875,7 @@
+  YTexS=rfree.c[1];
+ 
++#ifdef PCSX_LEGACY_GLES
++ pcsx_last_subtex = tsx;
++#endif
+  return &tsx->Opaque;
+ }
+@@ -4100,4 +4128,7 @@
+              uiStexturePage[tsx->cTexID]=gTexName;
+              tsx->Opaque=ubOpaqueDraw;
++#ifdef PCSX_LEGACY_GLES
++             tsx->no_cutout = g_last_subtex_no_cutout;
++#endif
+             }
+           }
+@@ -4165,4 +4253,10 @@
+    if(iFrameTexType && Fake15BitTexture()) 
+-    return (GLuint)gTexName;
++    {
++#ifdef PCSX_LEGACY_GLES
++     pcsx_set_texture_opaque(0);
++     pcsx_set_tex_stp(0);
++#endif
++     return (GLuint)gTexName;
++    }
+   }           
+  else 
+@@ -4206,4 +4300,9 @@
+  uiStexturePage[iCache]=gTexName;
+  *OPtr=ubOpaqueDraw;
++#ifdef PCSX_LEGACY_GLES
++ pcsx_last_subtex->no_cutout = g_last_subtex_no_cutout;
++ pcsx_set_texture_opaque(g_last_subtex_no_cutout & 1);
++ pcsx_set_tex_stp((g_last_subtex_no_cutout & 2) != 0);
++#endif
+  return (GLuint) gTexName;
+ }
+--- a/plugins/gpu-gles/gpuPrim.c
++++ b/plugins/gpu-gles/gpuPrim.c
+@@ -979,5 +979,11 @@
+    if (pcsx_gp0_sample) pcsx_gp0_section(GP0_TEXTURE);
++#ifdef PCSX_LEGACY_GLES
++   if(bUsingTWin)       { pcsx_set_texture_opaque(0); pcsx_set_tex_stp(0); currTex=LoadTextureWnd(GlobalTexturePage,GlobalTextTP, ulClutID); }
++   else if(bUsingMovie) { pcsx_set_texture_opaque(0); pcsx_set_tex_stp(0); currTex=LoadTextureMovie(); }
++   else                 currTex=SelectSubTextureS(GlobalTextTP,ulClutID);
++#else
+    if(bUsingTWin)       currTex=LoadTextureWnd(GlobalTexturePage,GlobalTextTP, ulClutID);
+    else if(bUsingMovie) currTex=LoadTextureMovie();
+    else                 currTex=SelectSubTextureS(GlobalTextTP,ulClutID);
++#endif
+    if (pcsx_gp0_sample) pcsx_gp0_section(GP0_REST);

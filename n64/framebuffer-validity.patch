@@ -1,0 +1,55 @@
+diff --git a/GLideN64/src/FrameBuffer.cpp b/GLideN64/src/FrameBuffer.cpp
+index 68cf2bf..97b6e1d 100644
+--- a/GLideN64/src/FrameBuffer.cpp
++++ b/GLideN64/src/FrameBuffer.cpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <vector>
+ #include "FrameBuffer.h"
++#include <framebuffer-validity.h>
+ #include "DepthBuffer.h"
+ #include "N64.h"
+ #include "RSP.h"
+@@ -271,15 +272,20 @@ bool FrameBuffer::isValid(bool _forceCheck) const
+ 		const u32 ci_width_in_dwords = m_width >> (3 - m_size);
+ 		const u32 start = (m_startAddress >> 2) + static_cast<u32>(m_clearParams.uly) * ci_width_in_dwords;
+ 		const u32 * dst = pData + start;
++		const u32 limit = (m_endAddress - m_startAddress) / 400; // threshold level 1% of dwords
++		if (limit == 0)
++			return false;
+ 		u32 wrongPixels = 0;
+-		for (s32 y = m_clearParams.uly; y < lry; ++y) {
+-			for (s32 x = m_clearParams.ulx; x < m_clearParams.lrx; ++x) {
+-				if ((dst[x] & 0xFFFEFFFE) != testColor)
+-					++wrongPixels;
++		if (m_clearParams.ulx < m_clearParams.lrx) {
++			const u32 words = m_clearParams.lrx - m_clearParams.ulx;
++			for (s32 y = m_clearParams.uly; y < lry; ++y) {
++				wrongPixels += framebufferDifferences<true>(dst + m_clearParams.ulx, nullptr, testColor, words);
++				if (wrongPixels >= limit)
++					return false;
++				dst += ci_width_in_dwords;
+ 			}
+-			dst += ci_width_in_dwords;
+ 		}
+-		return wrongPixels < (m_endAddress - m_startAddress) / 400; // threshold level 1% of dwords
++		return true;
+ 	} else if (m_fingerprint) {
+ 			//check if our fingerprint is still there
+ 			u32 start = m_startAddress >> 2;
+@@ -290,14 +296,7 @@ bool FrameBuffer::isValid(bool _forceCheck) const
+ 	} else if (!m_RdramCopy.empty()) {
+ 		const u32 * const pCopy = reinterpret_cast<const u32* >(m_RdramCopy.data());
+ 		const u32 size = static_cast<u32>(m_RdramCopy.size());
+-		const u32 size_dwords = size >> 2;
+-		u32 start = m_startAddress >> 2;
+-		u32 wrongPixels = 0;
+-		for (u32 i = 0; i < size_dwords; ++i) {
+-			if ((pData[start++] & 0xFFFEFFFE) != (pCopy[i] & 0xFFFEFFFE))
+-				++wrongPixels;
+-		}
+-		return wrongPixels < size / 400; // threshold level 1% of dwords
++		return framebufferMatches(pData + (m_startAddress >> 2), pCopy, size >> 2, size / 400);
+ 	}
+ 	return true; // No data to decide
+ }
