@@ -8,6 +8,24 @@
 
 # OpenATM Native Emulators
 
+**[35 cores · 52 systems · Project X](https://github.com/listyque/OpenATM-Native-Emulators/releases/download/arm-packs-1/OpenATM-35-project-x.zip)**　·　**[35 cores · 52 systems · XGB35](https://github.com/listyque/OpenATM-Native-Emulators/releases/download/arm-packs-1/OpenATM-35-xgb35.zip)**
+
+After installing [OpenATM SD Preview 1](https://github.com/listyque/OpenATM/blob/main/install/README.md#sd-preview), extract **one** full ZIP for your model to the root of the card. Merge directories and replace matching package files. This restores the Preview 1 cores and creates game folders. Back up any custom core updates first.
+
+| Sega / Nintendo | SD folder |
+|---|---|
+| Mega Drive / Genesis | `Roms/MD/` |
+| Super Nintendo / SNES | `Roms/SFC/` |
+| Master System | `Roms/MS/` |
+| Game Gear | `Roms/GG/` |
+| SG-1000 | `Roms/SG1000/` |
+| Sega CD | `Roms/SEGACD/` |
+| 32X | `Roms/THIRTYTWOX/` |
+
+Look for **Mega Drive** and **Super Nintendo** in the launcher. Place games directly in their folders. If empty platforms are hidden, add games and restart the launcher. The mini packs below require the Preview 1 runtime. No games or retail BIOS files included.
+
+[Sega · PicoDrive](https://github.com/listyque/OpenATM-Native-Emulators/releases/download/arm-packs-1/OpenATM-Sega.zip)　·　[SNES · Snes9x 2005](https://github.com/listyque/OpenATM-Native-Emulators/releases/download/arm-packs-1/OpenATM-SNES.zip)　·　[SHA-256](https://github.com/listyque/OpenATM-Native-Emulators/releases/download/arm-packs-1/SHA256SUMS)
+
 [Download ZIPs and read the guide](INSTALL.md) · [Build from source](BUILD.md)
 
 A collection of emulator ports for OpenATM handhelds. The table tracks development and hardware tests.
