@@ -1,6 +1,7 @@
 #ifdef EMIT_WORKER
 #include "psx.h"
 static W ins_cycles=2;
+static inline void charge_ins(W n){m.cycle+=ins_cycles*n;}
 static inline W ins_budget(W c){return c>>1;}
 static B address_kinds[RAM/4];
 static W memory_epoch[RAM/256];

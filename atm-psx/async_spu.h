@@ -33,15 +33,41 @@ static void mix_barrier(void){
     pthread_mutex_unlock(&mix_lock);
     mix_pending=0;
 }
+static int spu_irq_reachable(W end){
+    if((port(0x1daa)&0x8040)!=0x8040||m.spu_irq||!m.active)return 0;
+    mix_barrier();
+    if(end<=out->samples)return 0;
+    W n=end-out->samples,irq=port(0x1da4);
+    for(W mask=m.active;mask;mask&=mask-1){
+        W k=__builtin_ctz(mask),reg=0x1c00+16*k;
+        const Voice *v=&m.voice[k];
+        W pitch=port(reg+4);if(pitch>0x4000)pitch=0x4000;
+        uint64_t total=(uint64_t)v->phase+(uint64_t)n*pitch;
+        if(total<28*4096)continue;
+        W blocks=(W)(total/(28*4096));
+        W a=v->addr&0x7fff8,flags=v->flags,rep=((W)port(reg+14)*8)&0x7fff8;
+        for(W b=0;b<blocks;b++){
+            if(flags&1){
+                a=rep;
+                if(!(flags&2))break;
+            }
+            if((a>>3)==irq||(((a+8)&0x7fff8)>>3)==irq)return 1;
+            flags=m.spu[a+1];
+            if(flags&4)rep=a;
+            a=(a+16)&0x7fff8;
+        }
+    }
+    return 0;
+}
 static void mix_submit(void){
     if(!mix_checked){
         mix_checked=1;
         if(getenv("ATM_PSX_ASYNC_SPU")&&!pthread_create(&mixer,NULL,mix_worker,NULL))mix_live=1;
     }
-    if(!mix_live||(port(0x1daa)&64))return;
+    if(!mix_live)return;
     mix_barrier();
     W end=m.cycle/768;
-    if(!m.active||end<=out->samples+95||end>m.ticklen/768)return;
+    if(!m.active||end<=out->samples+95||end>m.ticklen/768||spu_irq_reachable(end))return;
     mix_jobs++;mix_samples+=end-out->samples;
     pthread_mutex_lock(&mix_lock);
     mix_pending=1;mix_end=end;
@@ -60,6 +86,7 @@ void mix_shutdown(void){
     mix_checked=mix_live=mix_stop=0;mix_jobs=mix_samples=mix_waits=0;
 }
 #else
+static inline int spu_irq_reachable(W end){(void)end;return (port(0x1daa)&64)!=0;}
 static inline void mix_submit(void){}
 static inline void mix_barrier(void){}
 #endif

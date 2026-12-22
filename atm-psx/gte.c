@@ -157,7 +157,7 @@ static inline __attribute__((always_inline)) LocalVector local_matrix(
     }
     return r;
 }
-static inline void publish_local(const LocalVector *v,W dead){
+static inline __attribute__((always_inline)) void publish_local(const LocalVector *v,W dead){
     for(W i=0;i<3;i++){
         if(!(dead&(1u<<(25+i))))D[25+i]=v->mac[i];
         if(!(dead&(1u<<(9+i))))D[9+i]=v->ir[i];
@@ -220,28 +220,52 @@ static inline L transform(W matrix,W vec,W add,int shift,S lo){
 #endif
 #if defined(__arm__) && !defined(GTE_SCALAR)
 /* RTPS / RTPT ARMv7 fast paths with local FLAG accumulation and inlined math. */
-static inline __attribute__((always_inline)) void project_fast(W i,int shift,S lo,W *flag){
-#ifdef GTE_PROFILE
-    observe(i,shift,lo);
-#endif
+static inline __attribute__((always_inline)) void project_xy(
+    W xy,W zxy,int shift,S lo,W *flag,int no_flag,int no_cue){
     const W *rot=C;
-    W xy=i==3?(H)D[9]|(D[10]<<16):D[2*i];
-    W zxy=i==3?D[11]:D[2*i+1];
     L x0=(L)(S)C[5]*4096,x1=(L)(S)C[6]*4096,x2=(L)(S)C[7]*4096;
     DOT(x0,"d",xy,rot[0]);DOT(x0,"bb",zxy,rot[1]);
     DOT(x1,"bt",xy,rot[1]);DOT(x1,"tb",xy,rot[2]);DOT(x1,"bt",zxy,rot[2]);
     DOT(x2,"d",xy,rot[3]);DOT(x2,"bb",zxy,rot[4]);
-    S ir1=mac_f(0,x0,shift,lo,flag);
-    S ir2=mac_f(1,x1,shift,lo,flag);
-    mac_f(2,x2,shift,lo,flag);
-    W depth=sat_u16_64(x2>>12,18,flag);
+    S ir1,ir2;
+    W depth;
+    if(no_flag){
+        S mv0=(S)(x0>>shift),mv1=(S)(x1>>shift),mv2=(S)(x2>>shift);
+        if(lo){
+            __asm__("ssat %0,#16,%1":"=r"(ir1):"r"(mv0));
+            __asm__("ssat %0,#16,%1":"=r"(ir2):"r"(mv1));
+        }else{
+            __asm__("usat %0,#15,%1":"=r"(ir1):"r"(mv0));
+            __asm__("usat %0,#15,%1":"=r"(ir2):"r"(mv1));
+        }
+        if(!no_cue){
+            S ir3;
+            if(lo)__asm__("ssat %0,#16,%1":"=r"(ir3):"r"(mv2));
+            else __asm__("usat %0,#15,%1":"=r"(ir3):"r"(mv2));
+            D[25]=mv0;D[26]=mv1;D[27]=mv2;
+            D[9]=ir1;D[10]=ir2;D[11]=ir3;
+        }
+        L dz=x2>>12;
+        depth=dz<0?0:dz>65535?65535:(W)dz;
+    }else{
+        ir1=mac_f(0,x0,shift,lo,flag);
+        ir2=mac_f(1,x1,shift,lo,flag);
+        mac_f(2,x2,shift,lo,flag);
+        depth=sat_u16_64(x2>>12,18,flag);
+    }
     D[16]=D[17];D[17]=D[18];D[18]=D[19];D[19]=depth;
     W h=(H)C[26],q=0x1ffff;
     if(h<2*depth)q=perspective(h,depth);
-    else *flag|=1u<<17;
+    else if(!no_flag)*flag|=1u<<17;
     L sxf=(S)C[24]+(L)ir1*q,syf=(S)C[25]+(L)ir2*q;
-    S x=sat_s11((S)(sxf>>16),14,flag);
-    S y=sat_s11((S)(syf>>16),13,flag);
+    S x,y;
+    if(no_flag){
+        __asm__("ssat %0,#11,%1":"=r"(x):"r"((S)(sxf>>16)));
+        __asm__("ssat %0,#11,%1":"=r"(y):"r"((S)(syf>>16)));
+    }else{
+        x=sat_s11((S)(sxf>>16),14,flag);
+        y=sat_s11((S)(syf>>16),13,flag);
+    }
     W sxy=(H)x|((W)y<<16);
     D[12]=D[13];D[13]=D[14];D[14]=D[15]=sxy;
 #ifdef CORE
@@ -249,15 +273,29 @@ static inline __attribute__((always_inline)) void project_fast(W i,int shift,S l
     pgxp_record(sxy,sxf,syf,x,y);
     if(sgx_project&&shift==12&&lo==-32768)source_record(n,xy,zxy,q);
 #endif
-    L v=(S)C[28]+(L)(I)C[27]*q;
-    D[24]=v;D[8]=sat_ir0((S)(v>>12),flag);
+    if(!no_cue){
+        L v=(S)C[28]+(L)(I)C[27]*q;
+        D[24]=v;
+        if(no_flag){
+            S ir0=(S)(v>>12);
+            D[8]=ir0<0?0:ir0>4096?4096:ir0;
+        }else D[8]=sat_ir0((S)(v>>12),flag);
+    }
+}
+static inline __attribute__((always_inline)) void project_fast(W i,int shift,S lo,W *flag){
+#ifdef GTE_PROFILE
+    observe(i,shift,lo);
+#endif
+    W xy=i==3?(H)D[9]|(D[10]<<16):D[2*i];
+    W zxy=i==3?D[11]:D[2*i+1];
+    project_xy(xy,zxy,shift,lo,flag,0,0);
 }
 static inline void project(W i,int shift,S lo){
     W flag=C[31];
     project_fast(i,shift,lo,&flag);
     C[31]=flag;
 }
-static inline __attribute__((always_inline)) void project_three_body(W *flag,int clipped,int replay){
+static inline __attribute__((always_inline)) void project_three_body(W *flag,int clipped,int replay,int no_flag,int no_cue){
     const W r0=C[0],r1=C[1],r2=C[2],r3=C[3],r4=C[4];
     const L t0=(L)(S)C[5]*4096,t1=(L)(S)C[6]*4096,t2=(L)(S)C[7]*4096;
     const W h=(H)C[26];
@@ -272,22 +310,44 @@ static inline __attribute__((always_inline)) void project_three_body(W *flag,int
         DOT(x2,"d",xy,r3);DOT(x2,"bb",z,r4);
         /* RTPT publishes only the third MAC/IR set. FLAG and both
          * FIFOs still accumulate effects from all three projections. */
-        S a,b,c;
-        S ir1=local_mac(x0,12,-32768,0,flag,&a);
-        S ir2=local_mac(x1,12,-32768,1,flag,&b);
-        S ir3=local_mac(x2,12,-32768,2,flag,&c);
-        if(i==2&&!replay){
-            D[25]=a;D[26]=b;D[27]=c;
-            D[9]=ir1;D[10]=ir2;D[11]=ir3;
+        S ir1,ir2;
+        W depth;
+        if(no_flag){
+            S a=(S)(x0>>12),b=(S)(x1>>12),c=(S)(x2>>12);
+            __asm__("ssat %0,#16,%1":"=r"(ir1):"r"(a));
+            __asm__("ssat %0,#16,%1":"=r"(ir2):"r"(b));
+            if(i==2&&!replay&&!no_cue){
+                S ir3;
+                __asm__("ssat %0,#16,%1":"=r"(ir3):"r"(c));
+                D[25]=a;D[26]=b;D[27]=c;
+                D[9]=ir1;D[10]=ir2;D[11]=ir3;
+            }
+            L dz=x2>>12;
+            depth=dz<0?0:dz>65535?65535:(W)dz;
+        }else{
+            S a,b,c;
+            ir1=local_mac(x0,12,-32768,0,flag,&a);
+            ir2=local_mac(x1,12,-32768,1,flag,&b);
+            S ir3=local_mac(x2,12,-32768,2,flag,&c);
+            if(i==2&&!replay){
+                D[25]=a;D[26]=b;D[27]=c;
+                D[9]=ir1;D[10]=ir2;D[11]=ir3;
+            }
+            depth=sat_u16_64(x2>>12,18,flag);
         }
-        W depth=sat_u16_64(x2>>12,18,flag);
         D[17+i]=depth;
         W q=0x1ffff;
         if(h<2*depth)q=perspective(h,depth);
-        else *flag|=1u<<17;
+        else if(!no_flag)*flag|=1u<<17;
         L sxf=ofx+(L)ir1*q,syf=ofy+(L)ir2*q;
-        S x=sat_s11((S)(sxf>>16),14,flag);
-        S y=sat_s11((S)(syf>>16),13,flag);
+        S x,y;
+        if(no_flag){
+            __asm__("ssat %0,#11,%1":"=r"(x):"r"((S)(sxf>>16)));
+            __asm__("ssat %0,#11,%1":"=r"(y):"r"((S)(syf>>16)));
+        }else{
+            x=sat_s11((S)(sxf>>16),14,flag);
+            y=sat_s11((S)(syf>>16),13,flag);
+        }
         sxy[i]=(H)x|((W)y<<16);
 #ifdef CORE
         if(!replay){
@@ -297,14 +357,21 @@ static inline __attribute__((always_inline)) void project_three_body(W *flag,int
         }
 #endif
         /* With DQA zero all three depth cues (including FLAG) coincide. */
-        if((clipped||!dqa)&&i!=2)continue;
+        if(no_cue||((clipped||!dqa)&&i!=2))continue;
         L v=dqb+(L)dqa*q;
-        S ir=sat_ir0((S)(v>>12),flag);
-        if(i==2){D[24]=v;D[8]=ir;}
+        if(no_flag){
+            if(i==2){
+                S ir=(S)(v>>12);
+                D[24]=v;D[8]=ir<0?0:ir>4096?4096:ir;
+            }
+        }else{
+            S ir=sat_ir0((S)(v>>12),flag);
+            if(i==2){D[24]=v;D[8]=ir;}
+        }
     }
     D[12]=sxy[0];D[13]=sxy[1];D[14]=D[15]=sxy[2];
 }
-static inline void project_three_fast(W *flag){project_three_body(flag,0,0);}
+static inline void project_three_fast(W *flag){project_three_body(flag,0,0,0,0);}
 static inline __attribute__((always_inline)) void local_light(W fn,S lo,W dead,W *flag){
     W count=(fn==22||fn==32||fn==63)?3:1;
     W rgb_out[3];
@@ -399,13 +466,13 @@ void gte_commit_flag(void){
     memcpy(D,saved_rtpt.d,sizeof saved_rtpt.d);
     memcpy(C,saved_rtpt.rot,sizeof saved_rtpt.rot);
     memcpy(C+24,saved_rtpt.proj,sizeof saved_rtpt.proj);
-    project_three_body(&flag,0,1);
+    project_three_body(&flag,0,1,0,0);
     memcpy(D,regs,sizeof m.d);memcpy(C,regs+32,sizeof m.c);
     C[31]=flag|((flag&0x7f87e000u)?0x80000000u:0);
     replayed++;recent_reads++;
 }
 void projection_reset(void){
-    live_projection=!!getenv("ATM_PSX_GTE_LIVE");
+    live_projection=!getenv("ATM_PSX_NO_GTE_LIVE");
     live_cues=live_reused=0;
     live_lights=live_matrices=live_skipped=live_rows=live_dead=0;
     projection_changed=1;
@@ -473,6 +540,20 @@ static inline int use_cache(void){
 static inline __attribute__((always_inline)) W cue_value(W source,S lo,W *flag,W dead){
     W rgb=D[6]&0xff000000;
     S weight=(I)D[8];
+    if(!weight
+#ifdef CORE
+       &&!sgx_light
+#endif
+       &&(W)((S)C[21]+28672)<=61439u&&(W)((S)C[22]+28672)<=61439u&&(W)((S)C[23]+28672)<=61439u){
+        if((dead&(G_MAC|G_IR))!=(G_MAC|G_IR)){
+            for(int i=0;i<3;i++){
+                S base=(B)(source>>(8*i))*16;
+                if(!(dead&(1u<<(25+i))))D[25+i]=base;
+                if(!(dead&(1u<<(9+i))))D[9+i]=base;
+            }
+        }
+        return rgb|(source&0xffffff);
+    }
     for(int i=0;i<3;i++){
         S base=(B)(source>>(8*i))*16,far=(S)C[21+i],delta;
         if(far<base-32768){delta=-32768;*flag|=1u<<(24-i);}
@@ -489,7 +570,7 @@ static inline __attribute__((always_inline)) W cue_value(W source,S lo,W *flag,W
 #endif
     return rgb;
 }
-static inline void depth_color_f(W source,S lo,W *flag){
+static inline __attribute__((always_inline)) void depth_color_f(W source,S lo,W *flag){
     W rgb=cue_value(source,lo,flag,0);
     D[20]=D[21];D[21]=D[22];D[22]=rgb;
 }
@@ -604,21 +685,22 @@ void gte_fast(W fn){
     }
     gte_end(at);
 }
-static inline __attribute__((always_inline)) void rtps_core(void){
+static inline __attribute__((always_inline)) void rtps_core_xy(W xy,W z,int no_flag,int no_cue){
     if(cache_mode>=0
 #ifdef CORE
        ||profiling||probe
 #endif
     ){gte_fast(1);return;}
     W flag=0;m.gtes++;
-    project_fast(0,12,-32768,&flag);
-    C[31]=flag|((flag&0x7f87e000u)?0x80000000u:0u);
+    project_xy(xy,z,12,-32768,&flag,no_flag,no_cue);
+    if(!no_flag)C[31]=flag|((flag&0x7f87e000u)?0x80000000u:0u);
 }
-void gte_rtps(void){rtps_core();}
-void gte_rtps_inputs(W xy,W z){
-    D[0]=xy;D[1]=z;
-    rtps_core();
-}
+void gte_rtps(void){rtps_core_xy(D[0],D[1],0,0);}
+void gte_rtps_noflag(void){rtps_core_xy(D[0],D[1],1,0);}
+void gte_rtps_chain(void){rtps_core_xy(D[0],D[1],1,1);}
+void gte_rtps_inputs(W xy,W z){D[0]=xy;D[1]=z;rtps_core_xy(xy,z,0,0);}
+void gte_rtps_inputs_noflag(W xy,W z){D[0]=xy;D[1]=z;rtps_core_xy(xy,z,1,0);}
+void gte_rtps_inputs_chain(W xy,W z){D[0]=xy;D[1]=z;rtps_core_xy(xy,z,1,1);}
 void gte_rtpt(void){
     if(cache_mode>=0
 #ifdef CORE
@@ -637,12 +719,30 @@ void gte_rtpt(void){
         memcpy(saved_rtpt.rot,C,sizeof saved_rtpt.rot);
         memcpy(saved_rtpt.proj,C+24,sizeof saved_rtpt.proj);
         pending_flag=1;deferred++;
-        project_three_body(&flag,1,0);
+        project_three_body(&flag,1,0,1,0);
         C[31]=1;return;
     }
     if(batch_rtpt)project_three_fast(&flag);
     else{project_fast(0,12,-32768,&flag);project_fast(1,12,-32768,&flag);project_fast(2,12,-32768,&flag);}
     C[31]=flag|((flag&0x7f87e000u)?0x80000000u:0u);
+}
+void gte_rtpt_noflag(void){
+    if(cache_mode>=0
+#ifdef CORE
+       ||profiling||probe
+#endif
+    ){gte_fast(48);return;}
+    W discarded=0;m.gtes++;
+    project_three_body(&discarded,1,0,1,0);
+}
+void gte_rtpt_chain(void){
+    if(cache_mode>=0
+#ifdef CORE
+       ||profiling||probe
+#endif
+    ){gte_fast(48);return;}
+    W discarded=0;m.gtes++;
+    project_three_body(&discarded,1,0,1,1);
 }
 /* Only legal inside one compiled span ending in NCLIP or AVSZ. FLAG and MAC0
  * die there. IR0, MAC1..3, IR1..3 and both FIFOs remain observable. */
@@ -654,7 +754,7 @@ void gte_rtpt_clip(void){
     ){gte_rtpt();return;}
     W discarded=0;
     clip_pairs++;m.gtes++;
-    project_three_body(&discarded,1,0);
+    project_three_body(&discarded,1,0,1,0);
 }
 void gte_live(W op,W dead){
 #ifdef CORE
@@ -717,9 +817,11 @@ void gte_dpct(void){
     if(profiling||probe){gte_fast(42);return;}
 #endif
     W flag=0;m.gtes++;
-    depth_color_f(D[20],-32768,&flag);
-    depth_color_f(D[20],-32768,&flag);
-    depth_color_f(D[20],-32768,&flag);
+    W a=D[20]&0xffffff,b=D[21]&0xffffff,c=D[22]&0xffffff;
+    W z=cue_value(c,-32768,&flag,0);
+    W x=a==c?z:cue_value(a,-32768,&flag,G_MAC|G_IR);
+    W y=b==c?z:b==a?x:cue_value(b,-32768,&flag,G_MAC|G_IR);
+    D[20]=x;D[21]=y;D[22]=z;
     C[31]=flag|((flag&0x7f87e000u)?0x80000000u:0u);
 }
 #endif

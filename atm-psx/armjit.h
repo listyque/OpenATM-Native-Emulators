@@ -7,7 +7,9 @@
 #define OFF(field) ((W)offsetof(Machine,field))
 enum { MAX_INS=63, CACHE_BYTES=12*1024*1024, MAX_WORDS=3072 };
 enum { EQ=0,NE=1,CS=2,CC=3,GE=10,LT=11,GT=12,LE=13,AL=14 };
-typedef uint64_t (*Entry)(Machine*,B*,W,B*);
+typedef uint64_t (*Entry)(Machine*,B*,W,B*,const W*);
+enum { ENTRY_WORDS=2 };
+static W enter_stub,budget_stub;
 typedef struct { W pc,ins,older,words,direct; /* 0 independent, 1 direct link, even memory epoch tag */ W code[]; } Code;
 #define STALE 0x80000000u
 static B *arena;
@@ -19,6 +21,7 @@ static Recovery recovery[RECOVERY_MAX];
 static W originals[ORIGINAL_MAX];
 static DirectEdge direct_edges_arr[DIRECT_EDGES_MAX];
 static W direct_head[RAM/256],direct_edges_used;
+static int jit_step_now;
 static W recovery_used,original_used,slow_stub,chain_stub,jump_stub,slow_calls;
 static const W *original_code(Code *p){
     return p->words&STALE?originals+(p->words&~STALE):p->code+p->words;
@@ -251,6 +254,7 @@ static void chain_tail(W count,int target,W delay){
 static uint64_t recover(W index,const W *saved,W remaining){
     const Recovery *r=&recovery[index];
     slow_calls++;
+    jit_step_now=1;
     for(W i=0;i<6;i++)if(r->write[i]){
 #ifdef ARM_TRAFFIC
         traffic.flushes++;
@@ -259,6 +263,9 @@ static uint64_t recover(W index,const W *saved,W remaining){
     }
     if(r->delay){m.load=r->delay;m.value=saved[r->hold+1];}
     if(r->slot){m.slot=1;m.next=saved[0];}
+#ifdef JIT_AUDIT
+    audit_recovery(r->pc);
+#endif
     return ((uint64_t)(remaining-r->count)<<32)|r->pc;
 }
 static int make_stubs(void){
@@ -266,7 +273,18 @@ static int make_stubs(void){
      * start RW, and no instructions execute before publication. */
     B *base=arena-host_page;
     t.n=0;
-    slow_stub=(uintptr_t)base;
+    /* One AAPCS prologue for all C entries. The fifth argument is
+     * the same entry address used by the native link tables. */
+    enter_stub=(uintptr_t)base;
+    emit32(0xe92d5ff0); /* push {r4-r12,lr} */
+    move(4,0);move(5,1);move(6,2);move(7,3);
+    emit32(0xe59df028); /* ldr pc,[sp,#40] */
+    budget_stub=(uintptr_t)base+t.n*4;
+    /* BLCC at entry leaves LR immediately after the budget check.
+     * Recover the exact guest PC only on an exhausted chain. */
+    emit32(0xe51e0000|(offsetof(Code,code)+ENTRY_WORDS*4));
+    move(1,6);emit32(0xe8bd9ff0);
+    slow_stub=(uintptr_t)base+t.n*4;
     emit32(0xe92d4f08); /* push {r3,r8-r11,lr} */
     move(1,13);move(2,6);constant(12,(uintptr_t)recover);
     emit32(0xe12fff3c);emit32(0xe28dd018);emit32(0xe8bd9ff0);
@@ -292,14 +310,18 @@ static void jump_stub_at(W addr){
  * so one dirty byte invalidates the entire chain. Do not resurrect these
  * sources by comparing only their own guest words after a page change.
  * Never patch RX memory or reference an arena that publish may recycle. */
-static int direct_tail(W dest){
+static int direct_tail(W dest,W delay){
     W page=(dest&(RAM-1))>>8,src_page=(t.root&(RAM-1))>>8;
     int inter=page!=src_page;
     if(!cached_pc(dest)||(inter&&(!cross_page||versions[page]||versions[src_page]))||
        used_bytes+sizeof(Code)+4*(MAX_WORDS+MAX_INS)>CACHE_BYTES)return 0;
     W start=(uintptr_t)(arena+used_bytes+sizeof(Code));
-    W entry=links[(dest&(RAM-1))>>2];
-    if(dest==t.root&&!t.incoming&&!poll_head(dest))entry=start+20;
+    W index=(dest&(RAM-1))>>2,entry=links[index];
+    if(delay){
+        W tag=load_links[index];
+        entry=(tag>>24)==delay?(uintptr_t)arena+(tag&0xffffff):0;
+    }
+    if(dest==t.root&&delay==t.incoming&&!poll_head(dest)&&!stride_head(dest))entry=start;
     if(!entry)return 0;
     if(inter&&direct_edges_used+1>=DIRECT_EDGES_MAX)return 0;
     if(page<4096)emit32(0xe5d71000|page);
@@ -335,7 +357,7 @@ static void return_links(W count){
         constant(1,dest);emit32(0xe1500001);
         HIT(attempts,AL);HIT(matches,EQ);
         W miss=t.n;emit32(0);
-        if(!direct_tail(dest)){t.n=start;continue;}
+        if(!direct_tail(dest,0)){t.n=start;continue;}
         if(miss<MAX_WORDS)t.words[miss]=0x1a000000|((t.n-miss-2)&0xffffff);
         path_sites++;
     }
@@ -354,14 +376,17 @@ static void finish(Map s,W count,int target,int link,W known){
         W next=t.pc+count*4-4,op=ram(next-4);
         if((op>>26)==2||(op>>26)==3)known=(next&0xf0000000)|((op&0x3ffffff)<<2);
     }
-    if(!target||known)constant(0,known);else move(0,3);
     if(linking&&link&&!s.slot&&(!s.delay||(v2&&handoff))){
         emit32(0xe2466000|count); /* sub r6,r6,#count */
         if(s.delay)load_edges++;
+        /* A direct successor no longer consumes r0, even on budget
+         * exhaustion. Materialize its PC only on a dirty-page miss. */
+        int direct=v2&&direct_tail(known,s.delay);
+        if(!target||known)constant(0,known);else move(0,3);
+        if(!direct){
 #ifndef EMIT_WORKER
-        if(path_links&&v2&&target&&!known&&!s.delay&&count>=2)return_links(count);
+            if(path_links&&v2&&target&&!known&&!s.delay&&count>=2)return_links(count);
 #endif
-        if(!v2||s.delay||!direct_tail(known)){
             if(compact&&!s.delay&&stable_position()){
                 jump_stub_at(static_target(count,target)?chain_stub:jump_stub);
                 shared_tails++;return;
@@ -369,7 +394,10 @@ static void finish(Map s,W count,int target,int link,W known){
             chain_tail(count,target,s.delay);
         }
         move(1,6);
-    }else emit32(0xe2461000|count); /* sub r1,r6,#count */
+    }else{
+        if(!target||known)constant(0,known);else move(0,3);
+        emit32(0xe2461000|count); /* sub r1,r6,#count */
+    }
     emit32(0xe8bd9ff0); /* pop {r4-r12,pc} */
 }
 static Exit *side_exit(W count){
@@ -400,7 +428,9 @@ static void emit_exits(void){
                     emit32(0xe3520b01); /* cmp r2,#1024 */
                 }
                 /* Indexed word loads use r5 + (r1 << 2) on either path. */
-                if(e->indexed){
+                if(fastmem_active){
+                    /* r5 is fastmem_base and r0 already holds the aligned scratchpad offset. */
+                }else if(e->indexed){
                     ubfx(1,0,2,8);
                     _Static_assert(OFF(io)-OFF(ram)==0x200000,"scratch offset");
                     emit32(0xe2811702); /* add r1,r1,#0x80000 words */
@@ -431,8 +461,10 @@ static void emit_exits(void){
 }
 static void add_offset(W dest,W base,S disp){
     if(!disp){move(dest,base);return;}
-    if(disp>=-255&&disp<=255){
-        emit32((disp<0?0xe2400000:0xe2800000)|base<<16|dest<<12|(W)abs(disp));
+    W magnitude=(W)abs(disp);
+    if(magnitude<=255||(magnitude<=1020&&!(magnitude&3))){
+        W imm=magnitude<=255?magnitude:0xf00|(magnitude>>2);
+        emit32((disp<0?0xe2400000:0xe2800000)|base<<16|dest<<12|imm);
     }else{
         constant(12,disp);
         emit32(0xe080000c|base<<16|dest<<12);
@@ -480,13 +512,31 @@ static void memory_op(W op,W a,W b,int kind){
             goto access;
         }
     }
-    add_offset(0,a,(I)op);
+    /* Zero displacement needs no temporary copy before the BIC.
+     * Keep the original address for halfword alignment and MMIO. */
+    int single=fastmem_active&&!merge&&code!=34&&code!=38&&!(ak&8)&&!(store&&(ak&16));
+    int io=specialize_mem&&fast_mmio&&code!=50&&code!=58&&
+        ((ak&15)==4||(!store&&(ak&15)==6));
+    W direct_base=single&&!io&&!(I)op&&(size!=2||store)?a:0;
+    if(!direct_base)add_offset(0,a,(I)op);
     if(size==2&&!store){
         emit32(0xe3100001); /* preserve the scalar odd-halfword read */
         side_exit(t.ins);
     }else if(code==34||code==38)emit32(0xe2002003); /* byte offset */
     else if(size!=1&&!indexed&&!fastmem_active)emit32(0xe3c00000|(size-1));
-    if(code==34||code==38)emit32(0xe3c00003);
+    if(code==34||code==38){
+        /* Preserve the lane in r2. LWL/LWR can alternate between RAM
+         * and scratchpad at one site. Validate before load retirement. */
+        if(fastmem_active){
+            emit32(0xe3c0023e); /* bic r0,r0,#0xe0000003 */
+            emit32(0xe310057e); /* tst r0,#0x1f800000 */
+            Exit *miss=side_exit(t.ins);
+            miss->resume=t.n; /* validate all 19 scratchpad address bits */
+            emit32(0xe7951000); /* ldr r1,[r5,r0] */
+            goto merge_load;
+        }
+        emit32(0xe3c00003);
+    }
     if(!fastmem_active&&specialize_mem&&(ak&15)==1){
         /* An observed address is only a prediction. Guard all 19 bits
          * before the operation. On a type change step() retrains the site. */
@@ -547,8 +597,8 @@ static void memory_op(W op,W a,W b,int kind){
         if(!t.direct)t.direct=memory_epoch[(t.pc&(RAM-1))>>8]+2;
         return;
     }
-    if(fastmem_active&&!merge&&code!=34&&code!=38&&!(ak&8)&&!(store&&(ak&16))){
-        emit32(size==4?0xe3c0023e:size==2?0xe3c0021e:0xe3c0020e);
+    if(single){
+        emit32((size==4?0xe3c0023e:size==2?0xe3c0021e:0xe3c0020e)|direct_base<<16);
         Exit *miss=trap_exit(t.ins);
         if(!t.direct)t.direct=memory_epoch[(t.pc&(RAM-1))>>8]+2;
         retire_load();
@@ -647,9 +697,11 @@ access:
     }else if(code==34||code==38){
         /* Merge the previous pending value for adjacent LWL/LWR. The
          * source can be evicted by delayed(), so preserve it first. */
+        emit32(0xe5911000); /* aligned word */
+merge_load:
+        retire_load();
         move(0,b);
         W d=delayed(rt);
-        emit32(0xe5911000); /* aligned word */
         emit32(0xe1a02182); /* byte offset * 8 */
         if(code==34)emit32(0xe2622018); /* 24 - shift */
         emit32(0xe3e0c000); /* mvn ip,#0 */
@@ -750,7 +802,7 @@ static W word_run(W count,W loop_head){
        (fast_mmio&&((ak&15)==4||(!store&&(ak&15)==6))))return 0;
     W n=0,span=0;
     S low=(I)first,high=low;
-    int tail=vertex_jit&&!fastmem_active&&!t.map.delay&&code==43&&
+    int tail=vertex_jit&&!t.map.delay&&code==43&&
         t.ins+4<=count&&(loop_head<=t.ins||loop_head>=t.ins+4)&&vertex_tail(at);
     if(tail){
         n=2;span=4;
@@ -798,6 +850,7 @@ static W word_run(W count,W loop_head){
      * than adding a second instruction to every successful read. */
     int checked_read=wide_memory&&!store&&(code==50||span>124);
     if(hw_traps){
+        Exit *sp_miss=NULL;
         if(!t.direct)t.direct=memory_epoch[(t.pc&(RAM-1))>>8]+2;
         emit32(byte?0xe3c0020e:half?0xe3c0021e:0xe3c0023e);
         if(specialize_mem&&(ak&15)==1){
@@ -811,11 +864,12 @@ static W word_run(W count,W loop_head){
              * remain readable even when a code page is write protected. */
             emit32(0xe2802000|end_imm);
             emit32(0xe3520502); /* cmp r2,#0x800000 */
-            side_exit(t.ins)->cond=CS;
+            sp_miss=side_exit(t.ins);sp_miss->cond=CS;sp_miss->span=end_imm;
         }else{
             emit32(0xe310057e); /* tst r0,#0x1f800000 */
-            side_exit(t.ins);
+            sp_miss=side_exit(t.ins);sp_miss->span=end_imm;
         }
+        if(sp_miss)sp_miss->resume=t.n;
         emit32(0xe0851000); /* add r1,r5,r0 */
     }else if(!fastmem_active&&specialize_mem&&(ak&15)==1){
         ubfx(1,0,10,19);emit32(0xe3510a7e);side_exit(t.ins);
@@ -855,7 +909,11 @@ static W word_run(W count,W loop_head){
         t.map.lock=0;
         W xy=source(first>>16&31),z=source(ram(at+4)>>16&31);
         W dest=OFF(d)+4*(ram(at+8)>>11&31);
+        Exit *m0=hw_traps?trap_exit(t.ins):NULL;
+        if(m0)m0->trap=t.n;
         emit32(0xe5810000|(xy<<12));
+        Exit *m1=hw_traps?trap_exit(t.ins+1):NULL;
+        if(m1)m1->trap=t.n;
         emit32(0xe1c100b4|(z<<12));
         HIT(vertex_store,AL);store_sites++;
         if(project_span(at+8,count-t.ins-2,loop_head-t.ins-2)){
@@ -924,10 +982,18 @@ static int is_branch(W op){
     W code=op>>26;
     return (code>=1&&code<=7)||(!code&&((op&63)==8||(op&63)==9));
 }
+static uint64_t psx_div(W a,W b,int is_signed){
+    W lo,hi;
+    if(!b){hi=a;lo=is_signed&&(S)a<0?1:~0u;}
+    else if(!is_signed){lo=a/b;hi=a%b;}
+    else if(a==0x80000000u&&b==~0u){lo=a;hi=0;}
+    else{lo=(W)((S)a/(S)b);hi=(W)((S)a%(S)b);}
+    return ((uint64_t)hi<<32)|lo;
+}
 static int supported(W op){
     W code=op>>26,fn=op&63,rs=op>>21&31;
     if(!code)return fn==0||fn==2||fn==3||fn==4||(fn>=6&&fn<=9)||
-        (fn>=16&&fn<=19)||fn==24||fn==25||(fn>=32&&fn<=39)||fn==42||fn==43;
+        (fn>=16&&fn<=19)||(fn>=24&&fn<=27)||(fn>=32&&fn<=39)||fn==42||fn==43;
     if(code<16)return 1;
     if(code==16)return rs==0;
     if(code==18){
@@ -945,7 +1011,7 @@ static void compare_bool(W d,W cond){
  * Memory (including SWC2), branches and unknown instructions can leave
  * the compiled path. At such boundaries all unresolved bits stay live. */
 static W dead_gte(W pc,W left){
-    W open=G_IR|G_MAC|G_RGB|G_FLAG,dead=0;
+    W open=G_IR|G_MAC|G_RGB|G_FLAG|G_IR0|G_MAC0,dead=0;
     for(W i=1;i<left&&open;i++){
         W op=ram(pc+4*i),kind=op>>26,fn=op&63,rs=op>>21&31,rd=op>>11&31;
         W read=0,write=0;
@@ -963,13 +1029,16 @@ static W dead_gte(W pc,W left){
             }else if(rs&16){
                 write=G_FLAG;
                 switch(fn){
-                case 6:case 45:case 46:break;
+                case 6:case 45:case 46:write|=G_MAC0;break;
                 case 18:
                     if(((op>>15)&3)==3)read=G_IR;
                     write|=G_IR|G_MAC;break;
-                case 1:case 48:write|=G_IR|G_MAC;break;
-                case 22:case 32:case 63:write|=G_IR|G_MAC|G_RGB;break;
-                case 16:case 19:case 27:case 30:case 42:
+                case 1:case 48:write|=G_IR|G_MAC|G_IR0|G_MAC0;break;
+                case 22:read=G_IR0;write|=G_IR|G_MAC|G_RGB;break;
+                case 32:case 63:write|=G_IR|G_MAC|G_RGB;break;
+                case 16:case 19:case 42:
+                    read=G_RGB|G_IR0;write|=G_IR|G_MAC;break;
+                case 27:case 30:
                     read=G_RGB;write|=G_IR|G_MAC;break;
                 default:return dead;
                 }
@@ -1050,6 +1119,11 @@ static void translate(W op,int more,int simple_slot){
         }else if(fn==24||fn==25){
             W l=result(32),u=result(33);
             emit32((fn==24?0xe0c00090:0xe0800090)|u<<16|l<<12|b<<8|a);
+        }else if(fn==26||fn==27){
+            move(0,a);move(1,b);constant(2,fn==26);
+            call_c((uintptr_t)psx_div);
+            W l=result(32),u=result(33);
+            move(l,0);move(u,1);
         }else if(rd){
             d=result(rd);
             if(fn<=3){
@@ -1127,9 +1201,13 @@ static void translate(W op,int more,int simple_slot){
             write_field(0,OFF(c)+124);
             read_field(1,OFF(gtes));emit32(0xe2811001);write_field(1,OFF(gtes));
         }else if(specialize_gte&&(op&0x80400)==0x80000&&fn==1){
-            call_c((uintptr_t)gte_rtps);
+            W dead=t.map.slot?0:dead_gte(pc,gte_end_ins-t.ins);
+            W chain=G_FLAG|G_IR|G_MAC|G_IR0|G_MAC0;
+            call_c((uintptr_t)((dead&chain)==chain?gte_rtps_chain:(dead&G_FLAG)?gte_rtps_noflag:gte_rtps));
         }else if(specialize_gte&&(op&0x80400)==0x80000&&fn==48){
-            call_c((uintptr_t)gte_rtpt);
+            W dead=t.map.slot?0:dead_gte(pc,gte_end_ins-t.ins);
+            W chain=G_FLAG|G_IR|G_MAC|G_IR0|G_MAC0;
+            call_c((uintptr_t)((dead&chain)==chain?gte_rtpt_chain:(dead&G_FLAG)?gte_rtpt_noflag:gte_rtpt));
         }else if(specialize_gte&&(op&0x80400)==0x80000&&fn==16){
             call_c((uintptr_t)gte_dpcs);
         }else if(specialize_gte&&(op&0x80400)==0x80000&&fn==42){
@@ -1235,7 +1313,7 @@ static void init_jit(void){
     vertex_sites=store_sites=neon_sites=project_sites=0;
     vertex_jit=regions&&!getenv("ATM_PSX_NO_VERTEX_JIT");
     burst=!getenv("ATM_PSX_NO_BURST");
-    live_gte=!!getenv("ATM_PSX_GTE_LIVE");
+    live_gte=!getenv("ATM_PSX_NO_GTE_LIVE");
     specialize_gte=!getenv("ATM_PSX_GENERIC_GTE");
     rwx=!getenv("ATM_PSX_NO_RWX");
     fast_mmio=!getenv("ATM_PSX_NO_FAST_MMIO");
@@ -1282,6 +1360,9 @@ static W publish(W older){
         memcpy(originals+original_used,ram_mem+(t.pc&(RAM-1)),4*t.ins);
         original_used+=t.ins;
     }else memcpy(p->code+t.n,ram_mem+(t.pc&(RAM-1)),4*t.ins);
+    /* Resolve the conditional call after any arena recycle. */
+    W after=(uintptr_t)(p->code+ENTRY_WORDS+1);
+    t.words[ENTRY_WORDS-1]=0x3b000000|(((budget_stub-after)>>2)&0xffffff);
     memcpy(p->code,t.words,t.n*4);
 #ifdef ARM_SAMPLER
     if(block_count<MAX_SAMPLE_BLOCKS)blocks_pc[block_count++]=(SampleBlock){pos,t.pc};
@@ -1373,13 +1454,15 @@ static int body(W pc,W count){
                 t.map.lock=0;
                 W xy=source(ram(at)>>16&31),z=source(ram(at+4)>>16&31);
                 move(0,xy);move(1,z);
-                call_c((uintptr_t)gte_rtps_inputs);
+                W dead=dead_gte(at+4*(span-1),count-(t.ins+span-1));
+                W chain=G_FLAG|G_IR|G_MAC|G_IR0|G_MAC0;
+                call_c((uintptr_t)((dead&chain)==chain?gte_rtps_inputs_chain:(dead&G_FLAG)?gte_rtps_inputs_noflag:gte_rtps_inputs));
                 t.ins+=2;
                 for(W i=2;i+1<span;i++,t.ins++)translate(ram(at+4*i),1,0);
                 HIT(rtps_inputs,AL);project_sites++;continue;
             }
         }
-        if(vertex_jit&&!fastmem_active&&!target&&!t.map.delay&&t.ins+13<=count&&
+        if(vertex_jit&&!target&&!t.map.delay&&t.ins+13<=count&&
            (cycle_edge.head<=t.ins||cycle_edge.head>=t.ins+13)&&
            packed_xyz(pc+4*t.ins))t.ins+=9;
         TAG(3);if(word_run(count,cycle_edge.head))continue;
@@ -1404,6 +1487,19 @@ static int body(W pc,W count){
            !(op&0xffe0003f)){
             W tmp=op>>11&31,src=op>>16&31,left=op>>6&31;
             W next=ram(pc+4*t.ins+4),right=next>>6&31;
+            /* SLL tmp,src,n / ADD(U) tmp,base,tmp. The second operand
+             * observes a retiring load, the shift reads its old value. */
+            if(tmp&&src&&left&&(next&0xfc0007fe)==32&&(next>>11&31)==tmp){
+                W x=next>>21&31,y=next>>16&31,base=x==tmp?y:x;
+                if((x==tmp||y==tmp)&&base&&base!=tmp){
+                    t.map.lock=t.map.delay?(1<<t.map.hold):0;
+                    W input=source(src);
+                    retire_load();
+                    W add=source(base),dest=result(tmp);
+                    emit32(0xe0800000|add<<16|dest<<12|left<<7|input);
+                    t.ins++;continue;
+                }
+            }
             if(tmp&&src&&left&&left<=right&&
                (next&~0x7c0u)==((tmp<<16)|(tmp<<11)|2)){
                 t.map.lock=t.map.delay?(1<<t.map.hold):0;
@@ -1445,8 +1541,8 @@ void bg_emit(CompileJob *j){
     v2=regions=burst=vertex_jit=fuse_pairs=specialize_mem=fast_mmio=specialize_gte=mixed_runs=1;
     cycle_edge.head=MAX_INS;cycle_edge.entry=0;
     t.known=1;t.root=t.pc=j->pc;t.direct=t.incoming=t.exits=t.trap_n=0;
-    t.map=(Map){0};t.n=8;
-    live_gte=!!getenv("ATM_PSX_GTE_LIVE");
+    t.map=(Map){0};t.n=ENTRY_WORDS;
+    live_gte=!getenv("ATM_PSX_NO_GTE_LIVE");
     j->target=body(j->pc,j->count);
     j->result=t;
 }
@@ -1514,7 +1610,7 @@ static W short_successor(W dest){
     if(!linkable(dest))return 0;
     W entry=links[(dest&(RAM-1))>>2];
     if(!entry||!stable_position())return 0;
-    Code *p=(Code*)(uintptr_t)(entry-5*4-sizeof(Code));
+    Code *p=(Code*)(uintptr_t)(entry-offsetof(Code,code));
     if(p->pc!=dest||p->ins>(wide_edges?24:12))return 0;
     if((dest&255)+4*p->ins>256||m.dirty[(dest&(RAM-1))>>8]!=2)return 0;
     return p->ins;
@@ -1680,11 +1776,8 @@ static W translate_block(W pc,W older,W delay){
     t.known=1;
     t.root=pc;t.incoming=delay;t.direct=0;
     TAG(1);t.n=t.exits=t.trap_n=0;t.pc=pc;t.map=(Map){0};
-    emit32(0xe92d5ff0);
-    move(4,0);move(5,1);move(6,2);move(7,3);
     emit32(0xe3560000|count);
-    emit32(0x31a01006);
-    emit32(0x38bd9ff0);
+    emit32(0); /* blcc budget_stub, resolved by publish */
     HIT(entries,AL);
 #ifdef ARM_TRAFFIC
     count_native(hot_entries+((pc&(RAM-1))>>2),AL);
@@ -1699,7 +1792,7 @@ static W translate_block(W pc,W older,W delay){
     find_cycle(pc,count);
     int target=-1;
 #ifdef ASYNC_JIT
-    if(!delay&&t.n==8&&cycle_edge.head==MAX_INS)target=bg_take(pc,count);
+    if(!delay&&t.n==ENTRY_WORDS&&cycle_edge.head==MAX_INS)target=bg_take(pc,count);
 #endif
     if(target<0)target=body(pc,count);
     TAG(9);if(!close_cycle(count,target))local_edge(pc,count,target);
@@ -1737,6 +1830,9 @@ static W compile_block(W pc,W older,W delay){
             W child=translate_block(next,0,0);
             if(child<16)break;
             *slot=child;extra_blocks++;
+            if(linking&&linkable(next)&&m.dirty[(next&(RAM-1))>>8]==2&&
+               (!strides||!stride_head(next))&&(!polling||!poll_head(next)))
+                links[(next&(RAM-1))>>2]=(uintptr_t)(((Code*)(arena+child))->code);
         }
         /* Fill spare slots from recent repeat visits. Validate again at
          * publication, since a page can have changed while queued. */
@@ -1795,12 +1891,12 @@ static inline int jit_run(W pc,W end){
         W tag=m.load?load_links[index]:links[index];
         if(m.load){
             if((tag>>24)==m.load){
-                p=(Code*)(arena+(tag&0xffffff)-5*sizeof(W)-offsetof(Code,code));
+                p=(Code*)(arena+(tag&0xffffff)-offsetof(Code,code));
                 hand_runs++;
                 goto execute_block;
             }
         }else if(tag){
-            p=(Code*)(uintptr_t)(tag-5*sizeof(W)-offsetof(Code,code));
+            p=(Code*)(uintptr_t)(tag-offsetof(Code,code));
             goto execute_block;
         }
     }
@@ -1836,7 +1932,7 @@ static inline int jit_run(W pc,W end){
         if(slot->pos<16)return 0;
         p=(Code*)(arena+slot->pos);
         if(v2&&linking&&cached_pc(pc))
-            load_links[index]=(m.load<<24)|((B*)(p->code+5)-arena);
+            load_links[index]=(m.load<<24)|((B*)(p->code)-arena);
         hand_runs++;
     }else{
         W pos=lookup[index];
@@ -1873,19 +1969,21 @@ static inline int jit_run(W pc,W end){
             if(short_head(addr)&&short_poll(addr,end))return 1;
             if(poll_loop(pc,end))return 1;
         }
-        links[index]=linking&&linkable(pc)?(uintptr_t)(p->code+5):0;
+        links[index]=linking&&linkable(pc)?(uintptr_t)(p->code):0;
     }
 execute_block: ;
     W budget=ins_budget(end-m.cycle);
     if(p->ins>budget)return 0;
+    jit_clock_pct=clock_pct;
+    if(clock_pct){jit_start_cycle=m.cycle;jit_start_budget=budget;jit_start_phase=cycle_phase;}
     jit_end_cycle=m.cycle+budget*ins_cycles;
     jit_cpi=ins_cycles;
-    uint64_t out=((Entry)p->code)(&m,fastmem_active?fastmem_base:ram_mem,budget,m.dirty);
+    uint64_t out=((Entry)(uintptr_t)enter_stub)(&m,fastmem_active?fastmem_base:ram_mem,budget,m.dirty,p->code);
     W n=budget-(W)(out>>32);
     if(!n)return 0;
     m.pc=(W)out;
     if(!m.slot)m.next=m.pc+4;
-    m.cycle+=ins_cycles*n;m.native+=n;executed++;
+    charge_ins(n);m.native+=n;executed++;
     return 1;
 }
 void jit_close(void){
@@ -1899,7 +1997,7 @@ void jit_close(void){
         fprintf(stderr,"ARM_VERTEX packed=%u stores=%u neon=%u project=%u\n",vertex_sites,store_sites,neon_sites,project_sites);
         fprintf(stderr,"ARM_FUSION ubfx_sites=%u ctc2_sites=%u poll_runs=%u poll_ops=%u existing_poll_ops=%u\n",
                 packed_pairs,projection_pairs,short_runs,short_steps,long_steps);
-        fprintf(stderr,"PSX_TIMING cpi=%u stride_runs=%u stride_ops=%u\n",ins_cycles,stride_runs,stride_steps);
+        fprintf(stderr,"PSX_TIMING cpi=%u clock=%u stride_runs=%u stride_ops=%u\n",ins_cycles,clock_pct?clock_pct:100u/ins_cycles,stride_runs,stride_steps);
         fprintf(stderr,"ARM_BACKEND gen=%u slots=%u extended=%u spills=%u direct=%u load_edges=%u\n",
                 regions?3:v2?2:1,slots,extensions,spills,direct_edges,load_edges);
         fprintf(stderr,"ARM_STORAGE cold=%u cold_bytes=%u original_bytes=%u slow_calls=%u stub_bytes=%u\n",

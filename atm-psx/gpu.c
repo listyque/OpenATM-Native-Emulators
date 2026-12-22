@@ -47,7 +47,8 @@ static int dx,dy,clip_x0,clip_y0,clip_x1,clip_y1;
 static W hits,misses,resets,texture_bytes;
 static W window,windowed,split,ignored;
 static int no_window,legacy_blend,has_stencil,stencil_on;
-static W mask_mode,mask_used,cur_mask;
+static int stencil_emitted,opaque_used;
+static W mask_mode,mask_used,opaque_mask;
 enum { PGXP_MAP=16384 };
 typedef struct { W key; H gen,ref; B sub; } PgxpSlot;
 static PgxpSlot pgxp_map[PGXP_MAP];
@@ -150,7 +151,7 @@ int gpu_init(void){
     legacy_blend=getenv("ATM_PSX_LEGACY_BLEND")!=NULL;
     window=no_window?0:m.draw[2]&0xfffff;
     windowed=split=ignored=0;
-    has_stencil=stencil_on=0;mask_mode=mask_used=cur_mask=0;
+    has_stencil=stencil_on=stencil_emitted=opaque_used=0;mask_mode=mask_used=opaque_mask=0;
     memset(pgxp_map,0,sizeof pgxp_map);pgxp_gen=1;pgxp_verts=pgxp_hits=0;
     copy_vertices=!!getenv("ATM_PSX_COPY_VERTICES");
     borrowed_bytes=0;decode_only=0;batch=scratch;
@@ -238,7 +239,7 @@ static void draw_batch(const void *v,W n,W state,W tris){
     }
     else glDisable(GL_BLEND);
     if(stencil_on){
-        W check=cur_mask&2,set=(cur_mask&1)|!!(state&64);
+        W mask=(state>>7)&3,check=mask&2,set=(mask&1)|!!(state&64);
         if(check){
             glStencilFunc(GL_EQUAL,0,1);
             glStencilOp(GL_KEEP,GL_KEEP,set?GL_INVERT:GL_KEEP);
@@ -287,8 +288,9 @@ static void execute(const Command *cmd,const void *data){
         break;
     }
     case DEPTH:
-        glDepthMask(cmd->a?GL_TRUE:GL_FALSE);
-        if(cmd->a)glClear(GL_DEPTH_BUFFER_BIT);
+        if(cmd->a==2){glDisable(GL_DEPTH_TEST);glDepthMask(GL_FALSE);}
+        else if(cmd->a){glEnable(GL_DEPTH_TEST);glDepthMask(GL_TRUE);glClear(GL_DEPTH_BUFFER_BIT);}
+        else glDepthMask(GL_FALSE);
         break;
     case CLIP:
         if(cmd->a==~0u)glDisable(GL_SCISSOR_TEST);
@@ -300,7 +302,6 @@ static void execute(const Command *cmd,const void *data){
         else glClear(GL_COLOR_BUFFER_BIT);
         break;
     case MASK:
-        cur_mask=cmd->a;
         if(cmd->b&&!stencil_on){glEnable(GL_STENCIL_TEST);glStencilMask(1);stencil_on=1;}
         break;
     case END:
@@ -341,17 +342,22 @@ static void send_vertices(Vertex *v,W n,W state,W tris){
 static void flush(void){
     if(patch_count)flush_uploads();
     if(!layer)return;
+    if(mask_used&&!stencil_emitted){command((Command){MASK,0,1},NULL,0);stencil_emitted=1;}
     if(layers){
-        static const W order[MIXED]={0,3,2,5,1,4};
-        command((Command){DEPTH,1},NULL,0);
-        for(W k=0;k<MIXED;k++){W i=order[k];if(used[i])send_vertices(batch[i],used[i],i>=3?((i-3)|32):i,used_tris[i]);}
-        command((Command){DEPTH,0},NULL,0);
+        if(opaque_used){
+            static const W order[MIXED]={0,3,2,5,1,4};
+            command((Command){DEPTH,1},NULL,0);
+            for(W k=0;k<MIXED;k++){W i=order[k];if(used[i])send_vertices(batch[i],used[i],(i>=3?((i-3)|32):i)|(opaque_mask<<7),used_tris[i]);}
+            if(runs)command((Command){DEPTH,0},NULL,0);
+        }else if(runs){
+            command((Command){DEPTH,2},NULL,0);
+        }
     }
     for(W i=0;i<runs;i++){
         W start=run[i].start,end=i+1<runs?run[i+1].start:used[MIXED];
         send_vertices(batch[MIXED]+start,end-start,run[i].state,run[i].tris);
     }
-    memset(used,0,sizeof used);memset(used_tris,0,sizeof used_tris);layer=runs=0;batch=scratch;
+    memset(used,0,sizeof used);memset(used_tris,0,sizeof used_tris);layer=runs=0;opaque_used=0;batch=scratch;
 }
 /* Texture coordinates are stored in half texels. Clamp the footprint to
  * the primitive's own texels, including on sprites packed edge to edge. */
@@ -409,11 +415,13 @@ static void submit_plane(Vertex *v,W n,W cmd,W clut,W plane){
     if((cmd&4)&&!mode)return;
     W blend=(page>>5)&3;
     if(legacy_blend&&blend!=1)blend=0;
-    W quad=indexed&&n==4;
-    W s=mode|((cmd&2)?(4|(blend<<3)):0)|(quad?32:0)|(mask_used&&plane==STP_TEXELS?64:0);
+    W quad=indexed&&n==4&&(!(cmd&2)||cmd>=96);
+    W s=mode|((cmd&2)?(4|(blend<<3)):0)|(quad?32:0)|(mask_used&&plane==STP_TEXELS?64:0)|(mask_mode<<7);
     W bucket=layers&&!(s&4)?(mode+(quad?3:0)):MIXED;
     W need=quad?4:(n==4?6:3);
+    if(bucket!=MIXED&&((opaque_used&&mask_mode!=opaque_mask)||(runs&&(mask_mode&2))))flush();
     if(layer==CAP||used[bucket]+need>BANK_VERTS)flush();
+    if(bucket!=MIXED&&!opaque_used){opaque_mask=mask_mode;opaque_used=1;}
     if(bucket==MIXED&&(!runs||run[runs-1].state!=s)){
         run[runs].start=used[MIXED];run[runs].tris=0;run[runs++].state=s;
     }
@@ -523,7 +531,7 @@ int render(const Stream *stream,W fbo,const Stream *future){
         return 0;
     }
     glDisable(GL_CULL_FACE);glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_STENCIL_TEST);stencil_on=0;cur_mask=0;
+    glDisable(GL_STENCIL_TEST);stencil_on=0;
     if(layers){glEnable(GL_DEPTH_TEST);glDepthFunc(GL_GEQUAL);glClearDepthf(0);}
     else glDisable(GL_DEPTH_TEST);
     glBindBuffer(GL_ARRAY_BUFFER,0);
@@ -577,8 +585,7 @@ static void prepare_range(const Stream *stream,W slot,W len,W pgxp,W mode,int mo
     W w=mode&64?368:widths[mode&3];
     W h=mode&8?256:240;
     dropped=0;
-    mask_used=0;
-    if(mask_mode){mask_used=1;command((Command){MASK,mask_mode,1},NULL,0);}
+    mask_used=mask_mode!=0;stencil_emitted=0;opaque_used=0;opaque_mask=mask_mode;
     int setup=1,clipped=0;
     W mirror_end=0;
     for(W j=0;j<len||more;){
@@ -670,7 +677,7 @@ static void prepare_range(const Stream *stream,W slot,W len,W pgxp,W mode,int mo
             W next=*p&3;
             if(has_stencil){
                 if(next)mask_used=1;
-                if(next!=mask_mode){flush();mask_mode=next;command((Command){MASK,mask_mode,mask_used},NULL,0);}
+                mask_mode=next;
             }else if(next)ignored++;
         }
         else if(cmd>=227&&cmd<=229){

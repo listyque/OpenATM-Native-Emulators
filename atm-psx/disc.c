@@ -41,6 +41,7 @@ void close_disc(void){
     mix_shutdown();
 #endif
     jit_close();
+    patch_clear();
 #ifdef CORE
     if(pf_started){
         pthread_mutex_lock(&pf_mu);
@@ -219,13 +220,13 @@ static int load(const char *file){
                 Voice *v=m.voice+i;
                 if(v->phase>=32*4096||v->env<0||v->env>32767||v->stage>4){fclose(f);return 0;}
             }
-            scene=f;return 1;
+            scene=f;patch_load("");return 1;
         }
         fclose(f);return 0;
     }
     int ok=state && snapshot(f);
     fclose(f);
-    if(state)return ok;
+    if(state){if(ok)patch_load("");return ok;}
     if(chd_open(file,CHD_OPEN_READ,NULL,&cd)==CHDERR_NONE){
         const chd_header *hdr=chd_get_header(cd);
         stride=hdr->unitbytes;cached=~0u;total_hunks=hdr->totalhunks;
@@ -268,8 +269,11 @@ static int load(const char *file){
     char *s=strchr((char*)b,':');if(!s)return 0;
     while(*++s=='\\'||*s=='/'){}
     s[strcspn(s,";\r\n \t")]=0;
+    const char *ov=getenv("ATM_PSX_BOOT_EXE");
+    if(ov&&*ov)s=(char*)ov;
     if(!strncasecmp(s,"SLES",4)||!strncasecmp(s,"SCES",4))m.ticklen=677376;
     fprintf(stderr,"BOOT %s\n",s);
+    patch_load(s);
     if(!strcasecmp(s,"SLUS_004.33")&&!getenv("ATM_PSX_FULL_BOOT")){
         W game=find(dir,size,"GAME.EXE",&len);
         if(game&&load_exe(game))return 1;

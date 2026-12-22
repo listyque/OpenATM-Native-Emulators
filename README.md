@@ -8,7 +8,9 @@
 
 # OpenATM Native Emulators
 
-A collection of emulator ports for OpenATM handhelds. The table tracks development and hardware tests. Downloadable builds are listed separately in Releases.
+[Download ZIPs and read the guide](INSTALL.md) · [Build from source](BUILD.md)
+
+A collection of emulator ports for OpenATM handhelds. The table tracks development and hardware tests.
 
 | Project | System | Current focus |
 | --- | --- | --- |
@@ -51,7 +53,3 @@ Each sample covers 180 video interrupts after a recorded input sequence. Mario 6
 ## Reporting compatibility
 
 Include your device, emulator version, game region, patch status, resolution and the shortest steps that reproduce the issue. Keep ROMs, BIOS files and personal saves out of reports.
-
-## Downloads
-
-The [Releases](https://github.com/listyque/OpenATM-Native-Emulators/releases) page is reserved for public packages. No files have been released here yet.

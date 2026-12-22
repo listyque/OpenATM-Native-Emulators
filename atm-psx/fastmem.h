@@ -159,6 +159,7 @@ void fastmem_close(void){
         fastmem_sa_installed=0;
     }
     fastmem_active=0;
+    memset(fastmem_ro,0,sizeof fastmem_ro);
     ram_mem=m.ram;scratch_mem=m.io;
     if(fast_traps){munmap(fast_traps,FASTMEM_TRAPS_MAX*sizeof *fast_traps);fast_traps=NULL;}
     if(ram_rw){munmap(ram_rw,RAM);ram_rw=NULL;}

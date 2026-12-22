@@ -17,7 +17,7 @@ check:
 
 n64:
 	mkdir -p $(OUT)
-	$(ARM_CC) $(ARMFLAGS) -DCORE -DNATIVE_JIT -DARM_ABI=0x547355c $(addprefix $(N64)/,probe.c machine.c render.c core.c) $(LINK) -o $(OUT)/native.so
+	$(ARM_CC) $(ARMFLAGS) -DCORE $(NEAD_FLAGS) -DNATIVE_JIT -DARM_ABI=0x547355c $(addprefix $(N64)/,probe.c machine.c render.c core.c) $(LINK) -o $(OUT)/native.so
 
 psx:
 	test -f "$(LIBCHDR)/unity.c"

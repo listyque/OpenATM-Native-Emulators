@@ -99,18 +99,37 @@ static void mix_to(W end){
                 }
                 phase+=span*4096;j+=span;
                 continue;
+            }else if(steady){
+                if(!(l||r)||!v->env){
+                    if(!pitch){j=n;break;}
+                    W span=(28*4096-phase+pitch-1)/pitch;
+                    if(span>n-j)span=n-j;
+                    phase+=span*pitch;j+=span;
+                    continue;
+                }
+                S env=v->env;
+                const I *blk=v->block+1;
+                do{
+                    W pos=phase>>12;
+                    S a=blk[pos],b=blk[pos+1];
+                    S sample=a+(((b-a)*(S)(phase&4095))>>12);
+                    sample=sample*env>>15;
+                    mix[j][0]+=sample*l>>15;mix[j][1]+=sample*r>>15;
+                    phase+=pitch;j++;
+                }while(j<n&&phase<28*4096);
+                continue;
             }
             do{
-                W pos=(phase>>12)+1;
-                S a=v->block[pos],b=v->block[pos+1];
-                S sample=a+(((b-a)*(S)(phase&4095))>>12);
-                sample=sample*v->env>>15;
-                mix[j][0]+=sample*l>>15;mix[j][1]+=sample*r>>15;
-                phase+=pitch;j++;
-                if(!steady){
-                    envelope(v,adsr);
-                    if(!v->stage)break;
+                if(l||r){
+                    W pos=(phase>>12)+1;
+                    S a=v->block[pos],b=v->block[pos+1];
+                    S sample=a+(((b-a)*(S)(phase&4095))>>12);
+                    sample=sample*v->env>>15;
+                    mix[j][0]+=sample*l>>15;mix[j][1]+=sample*r>>15;
                 }
+                phase+=pitch;j++;
+                envelope(v,adsr);
+                if(!v->stage)break;
             }while(j<n&&phase<28*4096);
             if(!v->stage)break;
         }

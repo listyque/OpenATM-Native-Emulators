@@ -18,6 +18,10 @@ typedef struct {
 extern int profiling __attribute__((visibility("hidden")));
 extern W jit_end_cycle __attribute__((visibility("hidden")));
 extern W jit_cpi __attribute__((visibility("hidden")));
+extern W jit_clock_pct __attribute__((visibility("hidden")));
+extern W jit_start_cycle __attribute__((visibility("hidden")));
+extern W jit_start_budget __attribute__((visibility("hidden")));
+extern W jit_start_phase __attribute__((visibility("hidden")));
 extern TickProfile prof;
 static inline uint64_t profile_ns(void){
     struct timespec ts;
@@ -106,9 +110,17 @@ void gte_mvmva(W op);
 void gte_dpcs(void);
 void gte_dpct(void);
 void gte_rtps(void);
+void gte_rtps_noflag(void);
+void gte_rtps_chain(void);
 void gte_rtps_inputs(W xy,W z);
+void gte_rtps_inputs_noflag(W xy,W z);
+void gte_rtps_inputs_chain(W xy,W z);
 void gte_rtpt(void);
+void gte_rtpt_noflag(void);
+void gte_rtpt_chain(void);
 void gte_rtpt_clip(void);
+#define G_IR0 (1u<<8)
+#define G_MAC0 (1u<<24)
 #define G_IR (7u<<9)
 #define G_MAC (7u<<25)
 #define G_RGB (7u<<20)
@@ -126,6 +138,9 @@ int save_scene(const char *file);
 void reset_cpu(void);
 void jit_close(void);
 void close_disc(void);
+void patch_load(const char *serial);
+void patch_apply(void);
+void patch_clear(void);
 int sector(W lba,B *dst);
 void cd_event(void);
 void tick(W buttons);

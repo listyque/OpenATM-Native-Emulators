@@ -55,7 +55,7 @@ static int bg_take(W pc,W n){
        j->epoch!=memory_epoch[i>>6]||memcmp(j->words,ram_mem+4*i,4*n)||
        memcmp(j->kinds,address_kinds+i,n))return -1;
     t.ins=e->ins;t.n=e->n;t.direct=e->direct;t.map=e->map;t.exits=e->exits;
-    memcpy(t.words+8,e->words+8,4*(t.n-8));
+    memcpy(t.words+ENTRY_WORDS,e->words+ENTRY_WORDS,4*(t.n-ENTRY_WORDS));
     memcpy(t.exit,e->exit,sizeof(Exit)*t.exits);
     accepted++;
     return j->target;

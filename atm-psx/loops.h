@@ -26,7 +26,7 @@ static int short_poll(W a,W end){
     if(((rs==reg?value:m.r[rs])==(rt==reg?value:m.r[rt]))!=(b>>26==4))return 0;
     W n=ins_budget(end-m.cycle)/len;
     if(!n)return 0;
-    m.r[reg]=value;m.fast+=n*len;m.cycle+=n*len*ins_cycles;
+    m.r[reg]=value;m.fast+=n*len;charge_ins(n*len);
     short_runs++;short_steps+=n*len;
     return 1;
 }
@@ -88,7 +88,7 @@ static inline int poll_loop(W pc,W end){
     if(n>trips)n=trips;
     if(!n)return 0;
     if(ram(start)>>26==35)storemem(cell,trips-n,4);
-    m.r[acc]=v;m.cycle+=ins_cycles*len*n;m.fast+=len*n;long_steps+=len*n;
+    m.r[acc]=v;charge_ins(len*n);m.fast+=len*n;long_steps+=len*n;
     return 1;
 }
 
@@ -121,7 +121,7 @@ static int stride_loop(W pc,W end){
     }
     m.r[base]=m.r[tmp]=ptr;
     if(ptr==m.r[limit])jump(pc+16);
-    m.cycle+=ins_cycles*4*count;m.fast+=4*count;
+    charge_ins(4*count);m.fast+=4*count;
     stride_runs++;stride_steps+=4*count;
     return 1;
 }

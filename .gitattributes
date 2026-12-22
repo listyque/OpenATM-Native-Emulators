@@ -1,0 +1,5 @@
+*.sh text eol=lf
+*.cmd text eol=crlf
+*.zip binary
+*.gz binary
+SHA256SUMS text eol=lf

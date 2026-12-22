@@ -10,8 +10,10 @@ Machine m;
 W event_limit; /* CPU-owned, invalidated on side-effecting MMIO writes. */
 B page_span[RAM/256];
 #include "fastmem.h"
+#include "patches.h"
 int profiling;
 W jit_end_cycle, jit_cpi;
+W jit_clock_pct, jit_start_cycle, jit_start_budget, jit_start_phase;
 TickProfile prof;
 int verbose;
 /* Preserve elapsed scanlines across VBlank after a counter write.
@@ -93,7 +95,19 @@ static void dma(W c,W v){
     if(n>RAM/4){fail(m.pc,n);return;}
     if(verbose>=2)fprintf(stderr,"dma %u %x %x %x\n",c,a,b,v);
     if(c==6){
-        while(n--){poke(a,n?(a-4)&0x1fffff:0xffffff);a-=4;}
+        if(!n)goto done;
+        W end_a=(a-4*(n-1))&0x1ffffcu;
+        if(a>=end_a){
+            W p0=(end_a&(RAM-1))>>8,p1=(a&(RAM-1))>>8;
+            for(W p=p0;p<=p1;p++)dirty_page(p);
+        }else{
+            for(W p=0;p<RAM/256;p++)dirty_page(p);
+        }
+        while(n--){
+            W val=n?(a-4)&0x1fffff:0xffffff;
+            memcpy(ram_mem+(a&(RAM-4)),&val,4);
+            a=(a-4)&0x1ffffcu;
+        }
     }else if(c==4){
         sync_spu();
         for(W i=0;i<n;i++){
@@ -107,22 +121,50 @@ static void dma(W c,W v){
         }
         for(W i=0;i<16;i++)if(m.events[i][0]==0xf0000009&&m.events[i][1]==32)m.pending|=1u<<i;
     }else if(c==3){
-        for(W i=0;i<n;i++,cd.data_pos+=4)
-            poke(a+4*i,cd.data_pos<=sizeof cd.data-4?word(cd.data+cd.data_pos):0);
+        if(n){
+            W last=a+4*(n-1);
+            if((a&0x1ffffc)<RAM&&last<RAM&&last>=a){
+                W p0=(a&(RAM-1))>>8,p1=(last&(RAM-1))>>8;
+                for(W p=p0;p<=p1;p++)dirty_page(p);
+            }else{
+                for(W i=0;i<n;i++)dirty_page(((a+4*i)&(RAM-1))>>8);
+            }
+            for(W i=0;i<n;i++,cd.data_pos+=4){
+                W val=cd.data_pos<=sizeof cd.data-4?word(cd.data+cd.data_pos):0;
+                memcpy(ram_mem+((a+4*i)&(RAM-4)),&val,4);
+            }
+        }
     }else if(c==2){
         if(v&0x400){
             m.lists++;
             for(W j=0;!(a&0x800000);j++){
                 if(j>=65536){fail(m.pc,a);break;}
-                W tag=ram(a);
-                for(W i=1;i<=tag>>24;i++)emit(ram(a+i*4));
+                W tag=ram(a),cnt=tag>>24;
+                if(cnt){
+                    if(out->len+cnt>MAX_GP){fail(m.pc,out->data[0]);break;}
+                    W src_off=(a+4)&(RAM-4);
+                    if(src_off+cnt*4<=RAM){
+                        memcpy(out->data+out->len,ram_mem+src_off,cnt*4);
+                    }else{
+                        for(W i=0;i<cnt;i++)out->data[out->len+i]=ram(a+(i+1)*4);
+                    }
+                    out->len+=cnt;
+                }
                 a=tag&0xffffff;
             }
         }else if(v&1){
             m.transfers++;
-            for(W i=0;i<n;i++)emit(ram(a+4*i));
+            if(out->len+n>MAX_GP){fail(m.pc,n);goto done;}
+            W src_off=a&(RAM-4);
+            if(src_off+n*4<=RAM){
+                memcpy(out->data+out->len,ram_mem+src_off,n*4);
+            }else{
+                for(W i=0;i<n;i++)out->data[out->len+i]=ram(a+4*i);
+            }
+            out->len+=n;
         }
     }
+done:
 #ifdef CORE
     if(c==2){
         extern void gp_progress(void);
@@ -176,8 +218,19 @@ uint64_t io_read_pure(W addr,int size,W rem){
     addr&=0x1fffffff;
     if((addr>>16)!=0x1f80)return 0;
     H a=addr;
-    W cyc=jit_end_cycle-rem*jit_cpi;
+    W cyc=jit_clock_pct
+        ? jit_start_cycle+(W)(((uint64_t)(jit_start_budget-rem)*100u+jit_start_phase)/jit_clock_pct)
+        : jit_end_cycle-rem*jit_cpi;
     switch(a){
+    case 0x1040:
+        /* An ACK can raise a pending pad interrupt. Leave that transfer
+         * to the scalar dispatcher at its precise instruction boundary. */
+        if((m.mask&128)&&(m.sio_stat&2)&&m.sio_pos&&m.sio_pos<5&&(m.sio_ctrl&0x1000))return 0;
+        return (1ULL<<32)|io_read(addr,size);
+    case 0x1801:case 0x1802:
+        return (1ULL<<32)|io_read(addr,size);
+    case 0x1044:return (1ULL<<32)|(W)(5|m.sio_stat);
+    case 0x1048:case 0x104a:case 0x104c:case 0x104e:{W v=0;memcpy(&v,m.io+(a&-size),size);return (1ULL<<32)|v;}
     case 0x1800:return (1ULL<<32)|(W)(cd.index|0x10|(!cd.np?8:0)|(cd.pos<cd.len?32:0)|((m.io[0x1803]&128)&&cd.data_pos<(cd.mode&32?2340u:2048u)?64:0));
     case 0x1803:return (1ULL<<32)|(W)(0xe0|(cd.index&1?cd.flags:cd.enable));
     case 0x1070:return (1ULL<<32)|(W)m.irq;
@@ -192,6 +245,25 @@ uint64_t io_read_pure(W addr,int size,W rem){
     case 0x1124:{W v=0;memcpy(&v,m.io+(a&-size),size);return (1ULL<<32)|v;}
     }
     return 0;
+}
+static void sio_write(H a,W v){
+    switch(a){
+    case 0x104a:
+        m.sio_ctrl=v;
+        if(!(v&2))m.sio_pos=0;
+        if(v&16)m.sio_stat&=~0x280;
+        if(v&64)m.sio_stat=0;
+        break;
+    case 0x1040:{
+        if(m.sio_ctrl&0x2000||(!m.sio_pos&&(B)v!=1)){
+            m.sio_data=255;m.sio_stat=2;break;
+        }
+        W p=m.sio_pos++;
+        m.sio_data=p==1?0x41:p==2?0x5a:p==3?(B)~m.buttons:p==4?(B)(~m.buttons>>8):255;
+        m.sio_stat=2;
+        if(p<4 && !(m.sio_ctrl&0x1000))m.sio_stat|=128;
+        break;}
+    }
 }
 void io_write(W addr,W v,int size){
     event_limit=0;
@@ -214,21 +286,7 @@ void io_write(W addr,W v,int size){
         return;
     }
     switch(a){
-    case 0x104a:
-        m.sio_ctrl=v;
-        if(!(v&2))m.sio_pos=0;
-        if(v&16)m.sio_stat&=~0x280;
-        if(v&64)m.sio_stat=0;
-        break;
-    case 0x1040:{
-        if(m.sio_ctrl&0x2000||(!m.sio_pos&&(B)v!=1)){
-            m.sio_data=255;m.sio_stat=2;break;
-        }
-        W p=m.sio_pos++;
-        m.sio_data=p==1?0x41:p==2?0x5a:p==3?(B)~m.buttons:p==4?(B)(~m.buttons>>8):255;
-        m.sio_stat=2;
-        if(p<4 && !(m.sio_ctrl&0x1000))m.sio_stat|=128;
-        break;}
+    case 0x104a:case 0x1040:sio_write(a,v);break;
     case 0x1070:m.irq&=v;break;
     case 0x1074:m.mask=v&2047;break;
     case 0x10f4:case 0x10f6:
@@ -266,6 +324,11 @@ int io_write_pure(W addr,W v,int size){
     addr&=0x1fffffff;
     if((addr>>16)!=0x1f80)return 0;
     H a=addr;
+    if(a==0x1040||a==0x104a||a==0x1048||a==0x104c||a==0x104e){
+        memcpy(m.io+(a&-size),&v,size);
+        if(a==0x1040||a==0x104a)sio_write(a,v);
+        return 1;
+    }
     if(a==0x1800){
         memcpy(m.io+(a&-size),&v,size);
         cd.index=v&3;
@@ -294,13 +357,19 @@ void tick(W buttons){
     if(sgx_light)memset(&out->light,0,sizeof out->light);
 #endif
     out->samples=0;
-    for(W t=64*768;t<m.ticklen&&!m.error;t+=64*768){
+    for(W t=64*768;t<m.ticklen&&!m.error;){
+        if(!((m.mask&512)&&(port(0x1daa)&0x8040)==0x8040&&!m.spu_irq)){
+            t=((t-1)/(192*768)+1)*(192*768);
+            if(t>=m.ticklen)break;
+        }
         run_cpu(t);
-        if((m.mask&512)&&(port(0x1daa)&64))sync_spu();
+        if((m.mask&512)&&spu_irq_reachable(t/768))sync_spu();
         else if(!(t%(192*768)))mix_submit();
+        t+=64*768;
     }
     run_cpu(m.ticklen);
     sync_spu();
+    patch_apply();
     out->mode=m.mode;
     m.total+=m.cycle;m.cycle-=m.ticklen;
     m.frame++;

@@ -1,11 +1,22 @@
 #include "psx.h"
+#ifdef ARMJIT
+static __attribute__((noinline)) void bios(W pc);
+#else
 static void bios(W pc);
+#endif
 /* Guest timing experiment. Keep timers, CD and vblank in master cycles.
  * Both execution engines charge the same number of cycles per instruction. */
 #include "vsync.h"
-static W ins_cycles=2, single_wait;
+static W ins_cycles=2, clock_pct, cycle_phase, single_wait;
+static inline void charge_ins(W n){
+    if(!clock_pct){m.cycle+=ins_cycles*n;return;}
+    uint64_t total=(uint64_t)n*100u+cycle_phase;
+    m.cycle+=(W)(total/clock_pct);
+    cycle_phase=(W)(total%clock_pct);
+}
 static inline W ins_budget(W cycles){
-    return ins_cycles==2?cycles>>1:ins_cycles==1?cycles:cycles/3;
+    if(!clock_pct)return ins_cycles==2?cycles>>1:ins_cycles==1?cycles:cycles/3;
+    return (W)(((uint64_t)(cycles+1)*clock_pct-1u-cycle_phase)/100u);
 }
 #ifdef CPU_PROFILE
 static W frequency[RAM/4];
@@ -29,6 +40,7 @@ static void report_hot(void){
  * before translation. A mixed site stays generic until the next reset. */
 static B address_kinds[RAM/4];
 static W memory_epoch[RAM/256];
+static W smc_frame,smc_base;
 static int regions, specialize_mem,cache_events;
 enum { PATH_BUCKETS=4096 };
 typedef struct {W pc,op,dest[2],hits[2];} ReturnPath;
@@ -52,7 +64,11 @@ static void learn_path(W pc,W op,W target){
     }
 }
 #endif
+#ifdef ARMJIT
+static __attribute__((noinline)) void step(W pc,W op){
+#else
 static inline __attribute__((always_inline)) void step(W pc,W op){
+#endif
 #ifdef FRAME_AUDIT
     audit_step(pc,op);
 #endif
@@ -78,13 +94,17 @@ static inline __attribute__((always_inline)) void step(W pc,W op){
         }
         else if((p>>16)==0x1f80u){
             H a=p;
-            if(a==0x1800||a==0x1070||a==0x1074||
-               (c<40&&(a==0x1803||a==0x10f4||a==0x1824||a==0x1814||
+            if(a==0x1800||a==0x1070||a==0x1074||a==0x1048||a==0x104c||
+               a==0x1040||a==0x104a||a==0x104e||
+               (c<40&&(a==0x1044||a==0x1801||a==0x1802||a==0x1803||a==0x10f4||a==0x1824||a==0x1814||
                        a==0x1dae||a==0x1124||a==0x1100||a==0x1110||a==0x1120)))kind=4;
         }
         address_kinds[i]|=kind;
         if((((old_kind&15)==1||(old_kind&15)==4||(old_kind&15)==6)&&(address_kinds[i]&15)!=(old_kind&15))||
-           (fastmem_active&&((!(old_kind&8)&&(kind&8))||(!(old_kind&16)&&(kind&16))))){
+           (fastmem_active&&((!(old_kind&8)&&(kind&8))||(!(old_kind&16)&&(kind&16))||
+             /* An unobserved MMIO load may already be a faulting RAM
+              * access in a linked block. Retrain on its first slow exit. */
+             (kind==4&&!(old_kind&4)&&m.dirty[i>>6]==2)))){
             memory_epoch[i>>6]+=2;dirty_page(i>>6);
         }
     }
@@ -93,7 +113,7 @@ static inline __attribute__((always_inline)) void step(W pc,W op){
     if(prior)r[prior]=old;
     m.load=0;
     m.pc=m.next;m.next+=4;m.slot=0;
-    m.cycle+=ins_cycles;
+    charge_ins(1);
 #define LOAD(v) do{m.load=rt;m.value=(v);}while(0)
 #define BR(cond) do{m.slot=1;if(cond)m.next=br;}while(0)
     switch(op>>26){
@@ -202,7 +222,11 @@ static void context(W p,int save){
         else m.r[reg[i]]=ram(p+i*4);
     }
 }
+#ifdef ARMJIT
+static __attribute__((noinline)) void bios(W pc){
+#else
 static void bios(W pc){
+#endif
     W *r=m.r,fn=(pc&255)*256+(B)r[9],a=r[4],b=r[5],n=r[6];
     if(verbose>0&&fn!=0xb017&&fn!=0xb00b)fprintf(stderr,"BIOS %04x %x %x %x ra=%x\n",fn,a,b,n,r[31]);
     m.cycle+=40;
@@ -314,7 +338,11 @@ static void dispatch_irq(void){
     }
     context(m.hook,0);m.r[2]=1;jump(m.r[31]);
 }
+#ifdef ARMJIT
+static __attribute__((noinline)) void interrupt(void){
+#else
 static void interrupt(void){
+#endif
     if((m.irq&64)&&(m.mask&64)){
         for(int i=0;i<16;i++){
             W h=m.events[i][2];
@@ -344,8 +372,16 @@ void jit_close(void){}
 #endif
 void reset_cpu(void){
     const char *cpi=getenv("ATM_PSX_CPI");
+    const char *clk=getenv("ATM_PSX_CLOCK");
     int bench=getenv("ATM_PSX_BENCH")!=NULL;
-    ins_cycles=cpi&&bench&&!strcmp(cpi,"3")?3:cpi&&bench&&!strcmp(cpi,"1")?1:2;
+    cycle_phase=0;clock_pct=0;
+    if(clk){
+        int v=atoi(clk);
+        if(v==100)ins_cycles=1;
+        else if(v==50)ins_cycles=2;
+        else if(v>50&&v<=200){ins_cycles=2;clock_pct=(W)v;}
+        else ins_cycles=2;
+    }else ins_cycles=cpi&&bench&&!strcmp(cpi,"3")?3:cpi&&bench&&!strcmp(cpi,"1")?1:2;
     single_wait=bench&&getenv("ATM_PSX_SINGLE_WAIT")!=NULL;
 #ifdef CPU_PROFILE
     atexit(report_hot);
@@ -357,6 +393,7 @@ void reset_cpu(void){
     cache_events=!getenv("ATM_PSX_NO_EVENT_CACHE");
     fastmem_init();
     fastmem_sync_in();
+    smc_frame=m.frame;smc_base=fastmem_smc;
     init_jit();
 #endif
 }
@@ -378,6 +415,18 @@ static inline W deadline(W until){
 #endif
 void run_cpu(W until){
 #ifdef ARMJIT
+    /* SMC unprotects 4 KiB at a time. Avoid repeated invalidations on
+     * busy pages and ignore sparse hits accumulated over long sessions.
+     * Only change memory mappings between native chains. */
+    if(fastmem_active&&m.frame-smc_frame>=8){
+        if(fastmem_smc-smc_base>=16){
+            fastmem_close();
+            empty_arena();
+            memset(address_kinds,0,sizeof address_kinds);
+            memset(memory_epoch,0,sizeof memory_epoch);
+        }
+        smc_frame=m.frame;smc_base=fastmem_smc;
+    }
     event_limit=0;
 #endif
 #ifdef DISPATCH_AUDIT
@@ -419,13 +468,26 @@ void run_cpu(W until){
             mix.deadlines++;
             mix.limited+=limit<until;
 #endif
-            W start=m.cycle;
+            W start=m.cycle,start_n=m.native,start_f=m.fast;
             while(m.cycle<limit){
-                if(!jit_run(m.pc,limit)||m.slot||(m.load&&!handoff))break;
+                jit_step_now=0;
+                int ok=jit_run(m.pc,limit);
+                if(jit_step_now){
+                    if(m.cycle<limit&&!m.slot&&!m.resume&&m.next==m.pc+4&&
+                       m.pc-0x80006000u<RAM-0x6000&&!(m.pc&3)&&!(m.cp[12]&65536)&&
+                       !((m.irq&m.mask)&&(m.cp[12]&0x401)==0x401)){
+                        pc=m.pc;goto do_step;
+                    }
+                    break;
+                }
+                if(!ok||m.slot||(m.load&&!handoff))break;
                 if(m.pc-0x80006000u>=RAM-0x6000||(m.pc&3))break;
             }
-            if(m.cycle!=start)continue;
+            if(m.cycle!=start||m.native!=start_n||m.fast!=start_f)continue;
         }
+#endif
+#ifdef ARMJIT
+do_step: ;
 #endif
 #ifdef CPU_PROFILE
         frequency[(pc&(RAM-1))>>2]++;
